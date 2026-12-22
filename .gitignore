@@ -1,0 +1,19 @@
+# Build outputs
+build/
+build-*/
+out/
+
+# IDE & user local files
+.vs/
+.vscode/
+.cache/
+CMakeUserPresets.json
+*.user
+*.suo
+*.sln
+
+# Runtime databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.log
