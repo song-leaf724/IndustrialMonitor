@@ -25,6 +25,7 @@ endif()
 enable_testing()
 
 add_subdirectory(src/core)
+add_subdirectory(src/acquisition)
 add_subdirectory(apps/simulator)
 add_subdirectory(apps/monitor)
 add_subdirectory(tests)

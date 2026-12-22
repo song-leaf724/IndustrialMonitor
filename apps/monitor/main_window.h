@@ -5,6 +5,7 @@
 
 #include <QLabel>
 #include <QMainWindow>
+#include <QPlainTextEdit>
 #include <QPushButton>
 
 #include <cstdint>
@@ -24,6 +25,8 @@ public:
 private slots:
     void onSamplesReceived(const QVector<industrial::core::Sample>& samples);
     void onStatusChanged(const QString& status);
+    void onConnectionLost(const QString& reason);
+    void onLogMessage(const QString& line);
     void onToggleRunning();
 
 private:
@@ -41,7 +44,9 @@ private:
     QLabel* update_time_label_ = nullptr;
     QLabel* stats_label_ = nullptr;
     QPushButton* toggle_button_ = nullptr;
+    QPlainTextEdit* log_view_ = nullptr;
 
     std::uint64_t batch_count_ = 0;
     std::uint64_t sample_count_ = 0;
+    bool has_valid_reading_ = false;
 };

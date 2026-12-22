@@ -2,6 +2,8 @@ find_package(Qt6 REQUIRED COMPONENTS Core Network SerialBus)
 
 add_executable(simulator
     main.cpp
+    modbus_motor_server.h
+    modbus_motor_server.cpp
 )
 
 target_link_libraries(simulator

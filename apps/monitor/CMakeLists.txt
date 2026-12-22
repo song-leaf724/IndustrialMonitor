@@ -7,11 +7,14 @@ add_executable(monitor
     data_source.h
     mock_data_source.cpp
     mock_data_source.h
+    modbus_data_source.cpp
+    modbus_data_source.h
 )
 
 target_link_libraries(monitor
     PRIVATE
         industrial_core
+        industrial_acquisition
         Qt6::Widgets
         industrial_options
 )

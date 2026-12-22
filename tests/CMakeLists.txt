@@ -21,3 +21,20 @@ target_compile_definitions(core_tests
 )
 
 add_test(NAME core_tests COMMAND core_tests)
+
+add_executable(modbus_tests
+    modbus_loopback_tests.cpp
+)
+
+target_link_libraries(modbus_tests
+    PRIVATE
+        industrial_core
+        industrial_acquisition
+        Qt6::Core
+        Qt6::Network
+        Qt6::SerialBus
+        Qt6::Test
+        industrial_options
+)
+
+add_test(NAME modbus_tests COMMAND modbus_tests)

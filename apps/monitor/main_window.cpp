@@ -26,16 +26,18 @@ MainWindow::MainWindow(
     if (source_ != nullptr) {
         connect(source_, &MotorDataSource::samplesReceived, this, &MainWindow::onSamplesReceived);
         connect(source_, &MotorDataSource::statusChanged, this, &MainWindow::onStatusChanged);
+        connect(source_, &MotorDataSource::connectionLost, this, &MainWindow::onConnectionLost);
+        connect(source_, &MotorDataSource::logMessage, this, &MainWindow::onLogMessage);
     }
 }
 
 void MainWindow::buildUi() {
-    setWindowTitle(QStringLiteral("IndustrialMonitor W1 · 工业设备实时监控"));
-    resize(560, 400);
+    setWindowTitle(QStringLiteral("IndustrialMonitor W2 · Modbus TCP 实时监控"));
+    resize(640, 560);
 
     auto* central = new QWidget(this);
     auto* root_layout = new QVBoxLayout(central);
-    root_layout->setSpacing(12);
+    root_layout->setSpacing(10);
     root_layout->setContentsMargins(16, 16, 16, 16);
 
     auto* header_group = new QGroupBox(QStringLiteral("设备信息"), central);
@@ -51,7 +53,7 @@ void MainWindow::buildUi() {
     header_form->addRow(QStringLiteral("目标设备："), new QLabel(device_text, header_group));
 
     status_label_ = new QLabel(QStringLiteral("初始化中..."), header_group);
-    header_form->addRow(QStringLiteral("数据源状态："), status_label_);
+    header_form->addRow(QStringLiteral("连接状态："), status_label_);
     root_layout->addWidget(header_group);
 
     auto* metrics_group = new QGroupBox(QStringLiteral("实时测点读数"), central);
@@ -81,13 +83,21 @@ void MainWindow::buildUi() {
 
     auto* btn_layout = new QHBoxLayout();
     btn_layout->addStretch();
-    toggle_button_ = new QPushButton(QStringLiteral("停止采集"), central);
+    toggle_button_ = new QPushButton(QStringLiteral("连接 / 重连"), central);
     toggle_button_->setMinimumWidth(120);
     connect(toggle_button_, &QPushButton::clicked, this, &MainWindow::onToggleRunning);
     btn_layout->addWidget(toggle_button_);
     root_layout->addLayout(btn_layout);
 
-    root_layout->addStretch();
+    auto* log_group = new QGroupBox(QStringLiteral("通信日志"), central);
+    auto* log_layout = new QVBoxLayout(log_group);
+    log_view_ = new QPlainTextEdit(log_group);
+    log_view_->setReadOnly(true);
+    log_view_->setMaximumBlockCount(200);
+    log_view_->setMinimumHeight(140);
+    log_layout->addWidget(log_view_);
+    root_layout->addWidget(log_group, 1);
+
     setCentralWidget(central);
 }
 
@@ -108,6 +118,7 @@ void MainWindow::onSamplesReceived(const QVector<industrial::core::Sample>& samp
         return;
     }
 
+    has_valid_reading_ = true;
     ++batch_count_;
     sample_count_ += static_cast<std::uint64_t>(samples.size());
 
@@ -137,7 +148,22 @@ void MainWindow::onSamplesReceived(const QVector<industrial::core::Sample>& samp
 void MainWindow::onStatusChanged(const QString& status) {
     status_label_->setText(status);
     if (source_ != nullptr) {
-        toggle_button_->setText(source_->isRunning() ? QStringLiteral("停止采集") : QStringLiteral("启动采集"));
+        toggle_button_->setText(source_->isRunning() ? QStringLiteral("断开连接") : QStringLiteral("连接 / 重连"));
+    }
+}
+
+void MainWindow::onConnectionLost(const QString& reason) {
+    // Keep the last valid reading displayed; never replace with zero on timeout/disconnect.
+    if (has_valid_reading_) {
+        quality_label_->setText(QStringLiteral("Stale（已过期 · %1）").arg(reason));
+    } else {
+        quality_label_->setText(QStringLiteral("Bad（%1）").arg(reason));
+    }
+}
+
+void MainWindow::onLogMessage(const QString& line) {
+    if (log_view_ != nullptr) {
+        log_view_->appendPlainText(line);
     }
 }
 
