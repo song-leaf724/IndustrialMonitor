@@ -1,6 +1,7 @@
 #pragma once
 
 #include "industrial/core/types.h"
+#include "industrial/storage/storage_writer.h"
 
 #include <QMap>
 #include <QObject>
@@ -38,7 +39,10 @@ class MonitorService final : public QObject {
 public:
     explicit MonitorService(industrial::core::SystemConfig config, QObject* parent = nullptr);
     ~MonitorService() override;
-    void start();
+    industrial::core::Result<bool> start(const QString& databasePath = {});
+    void stop();
+    QString databasePath() const { return databasePath_; }
+    industrial::storage::WriterStats storageStats() const;
     void setRunning(const QString& nodeId, bool running);
     QVector<NodeView> snapshot() const;
     // Rolling chart positions are monotonic. Reading::tsMs remains UTC for display/storage.
@@ -58,7 +62,7 @@ private:
 
     industrial::core::SystemConfig config_;
     QThread thread_;
-    QObject* worker_ = nullptr;
+    bool started_ = false;
     QMap<QString, NodeSession*> sessions_; // acquisition thread only
     mutable std::mutex mutex_;
     QMap<QString, bool> commands_;
@@ -66,4 +70,7 @@ private:
     QVector<NodeView> views_;
     QVector<QMap<QString, QVector<TrendPoint>>> history_;
     quint64 nextSeq_ = 0;
+    QString databasePath_;
+    std::string runId_;
+    std::unique_ptr<industrial::storage::StorageWriter> writer_;
 };

@@ -1,5 +1,6 @@
 #include "main_window.h"
 
+#include "history_dialog.h"
 #include "monitor_service.h"
 #include "trend_chart.h"
 
@@ -140,6 +141,16 @@ void MainWindow::buildUi() {
     title->setObjectName(QStringLiteral("dashboardTitle"));
     header->addWidget(title);
     header->addStretch();
+    auto* historyButton = new QPushButton(QStringLiteral("历史记录"), central);
+    historyButton->setObjectName("historyButton");
+    historyButton->setEnabled(service_ && !service_->databasePath().isEmpty());
+    if (service_) historyButton->setToolTip(service_->databasePath());
+    connect(historyButton, &QPushButton::clicked, this, [this] {
+        auto* dialog = new HistoryDialog(service_->databasePath(), this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->open();
+    });
+    header->addWidget(historyButton);
     status_ = new QLabel(central);
     status_->setTextFormat(Qt::PlainText);
     status_->setObjectName(QStringLiteral("connectionStatus"));
@@ -198,9 +209,15 @@ void MainWindow::buildUi() {
                             QStringLiteral("0.0 帧/s"), QStringLiteral("实际绘制的数据帧，目标 20 帧/s"));
     totalSamples_ = statCard(stats, QStringLiteral("采集总计"), QStringLiteral("totalSamples"),
                             QStringLiteral("0 批 · 0 点"), QStringLiteral("本次运行所有节点的累计采集量"));
-    statCard(stats, QStringLiteral("写队列深度"), QStringLiteral("writeQueueDepth"),
-             QStringLiteral("未启用（W5）"), QStringLiteral("W5 接入持久化后显示队列深度"));
+    queueDepth_ = statCard(stats, QStringLiteral("写队列深度"), QStringLiteral("writeQueueDepth"),
+                           QStringLiteral("未启用"), QStringLiteral("待写点数 / 容量，达到 80% 时警告"));
     root->addLayout(stats);
+    storageSummary_ = new QLabel(central);
+    storageSummary_->setObjectName("storageSummary");
+    storageSummary_->setTextFormat(Qt::PlainText);
+    storageSummary_->setWordWrap(true);
+    storageSummary_->setVisible(service_ && !service_->databasePath().isEmpty());
+    root->addWidget(storageSummary_);
 
     auto* content = new QSplitter(Qt::Vertical, central);
     content->setChildrenCollapsible(false);
@@ -364,6 +381,19 @@ void MainWindow::refreshNode(const NodeView* node) {
 
 void MainWindow::refreshStats(quint64 batches, quint64 samples) {
     totalSamples_->setText(QStringLiteral("%1 批 · %2 点").arg(batches).arg(samples));
+    if (service_ && !service_->databasePath().isEmpty()) {
+        const auto s = service_->storageStats();
+        queueDepth_->setText(QStringLiteral("%1 / %2").arg(s.queued).arg(s.capacity));
+        const bool loss = s.rejected || s.failed || !s.error.empty();
+        const auto state = loss ? QStringLiteral("写入异常") :
+            s.warning ? QStringLiteral("队列已达 80%") : QStringLiteral("SQLite WAL");
+        const auto style = loss ? QStringLiteral("color: #b91c1c; font-weight: 600;") :
+            s.warning ? QStringLiteral("color: #9a3412; font-weight: 600;") : QStringLiteral("color: #475569;");
+        if (storageSummary_->styleSheet() != style) storageSummary_->setStyleSheet(style);
+        storageSummary_->setText(QStringLiteral("%1   ·   已提交 %2   ·   在途 %3   ·   重复 %4   ·   拒收 %5   ·   失败 %6   %7")
+            .arg(state).arg(s.committed).arg(s.inflight).arg(s.duplicates).arg(s.rejected)
+            .arg(s.failed).arg(QString::fromStdString(s.error)));
+    }
     if (rateClock_.elapsed() < 1000) {
         return;
     }

@@ -1,9 +1,13 @@
 #include "industrial/core/config_loader.h"
 #include "main_window.h"
+#include "history_dialog.h"
 #include "monitor_service.h"
 #include "trend_chart.h"
 
 #include <QComboBox>
+#include <QLineEdit>
+#include <QTableWidget>
+#include <QTemporaryDir>
 #include <QModbusTcpServer>
 #include <QPointer>
 #include <QPushButton>
@@ -12,6 +16,7 @@
 #include <QTimer>
 #include <QtTest/QtTest>
 #include <algorithm>
+#include <set>
 
 using namespace industrial::core;
 
@@ -48,6 +53,64 @@ private slots:
         QCOMPARE(result.value.devices[0].protocol, std::string("node"));
         QCOMPARE(result.value.devices[1].protocol, std::string("modbus"));
         QVERIFY(!loadConfigFromJson(R"({"devices":[{"protocol":"bad"}],"points":[]})").ok);
+    }
+
+    void persistenceAcrossRuns() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto path = temp.filePath("history.db");
+        TestAgent agent;
+        QVERIFY(agent.listen(QHostAddress::LocalHost));
+        std::size_t total = 0;
+        for (int run = 0; run < 2; ++run) {
+            MonitorService service(testConfig(agent.serverPort()));
+            const auto opened = service.start(path);
+            QVERIFY2(opened.ok, opened.error.c_str());
+            QTRY_VERIFY(service.snapshot()[0].samples >= 2 && service.snapshot()[1].samples > 0);
+            if (run == 0) {
+                agent.response = "{\"host.cpu_util\":18}\n";
+                QTRY_VERIFY(service.snapshot()[0].readings.last().stale);
+                QTRY_VERIFY(service.storageStats().committed > 0);
+            } else {
+                MainWindow window(&service);
+                auto* button = window.findChild<QPushButton*>("historyButton");
+                QVERIFY(button && button->isEnabled());
+                button->click();
+                auto* dialog = window.findChild<HistoryDialog*>();
+                QVERIFY(dialog);
+                auto* rows = dialog->findChild<QTableWidget*>("historyTable");
+                auto* input = dialog->findChild<QLineEdit*>("historyPointInput");
+                auto* query = dialog->findChild<QPushButton*>("historyQueryButton");
+                QVERIFY(rows && input && query);
+                QTRY_VERIFY(query->isEnabled() && rows->rowCount() > 0);
+                input->setText("agent.gpu0.temp");
+                query->click();
+                QTRY_VERIFY(query->isEnabled());
+                QVERIFY(rows->rowCount() > 0);
+                for (int i = 0; i < rows->rowCount(); ++i)
+                    QCOMPARE(rows->item(i, 2)->text(), QString("agent.gpu0.temp"));
+                dialog->close();
+            }
+            service.stop();
+            const auto views = service.snapshot();
+            const auto stats = service.storageStats();
+            QVERIFY2(stats.error.empty(), stats.error.c_str());
+            QCOMPARE(stats.committed, views[0].samples + views[1].samples);
+            QCOMPARE(stats.queued + stats.inflight + stats.failed + stats.rejected + stats.duplicates, 0u);
+            total += stats.committed;
+        }
+        auto reader = industrial::storage::makeSqliteStore();
+        QVERIFY(reader->open(path.toStdString(), true).ok);
+        auto history = reader->queryRange({});
+        QVERIFY(history.ok);
+        QCOMPARE(history.value.size(), total);
+        std::set<std::string> runs;
+        for (const auto& row : history.value) {
+            runs.insert(row.run_id);
+            QVERIFY(row.sample.quality == SampleQuality::Good);
+        }
+        QCOMPARE(runs.size(), std::size_t{2});
+        reader->close();
     }
 
     void extremesAndGaps() {

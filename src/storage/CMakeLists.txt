@@ -1,0 +1,12 @@
+find_package(Qt6 REQUIRED COMPONENTS Core Sql)
+find_package(Threads REQUIRED)
+
+add_library(industrial_storage STATIC
+    src/sqlite_store.cpp
+    src/storage_writer.cpp
+)
+target_include_directories(industrial_storage PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(industrial_storage
+    PUBLIC industrial_core
+    PRIVATE Qt6::Sql Threads::Threads industrial_options
+)

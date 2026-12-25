@@ -2,7 +2,7 @@
 
 用一个 Windows 或 Linux 桌面窗口，同时观察 Linux 主机、NVIDIA GPU 和 Modbus TCP 设备。选择节点、设备和指标即可查看最近 60 秒的变化。断线时保留最后的有效值，标记过期，并在曲线上留出缺口。
 
-**v0.2 · W1～W4** 已实现独立 Linux 采集代理、多节点轮询、自动重连和实时曲线。当前数据只保留在内存中。下一步是 W5 的 SQLite WAL 批量写入与有界队列。
+**W1～W5** 已实现独立 Linux 采集代理、多节点轮询、自动重连、实时曲线和本地 SQLite 历史记录。重启监控端后，点击「历史记录」即可查看最近 200 条已提交样本。下一步是 W6 的告警、时间范围回溯和 CSV 导出。
 
 ![Windows 监控端显示 WSL2 中 RTX 4050 的功耗、温度、利用率和显存](docs/w4_dashboard.png)
 
@@ -32,7 +32,7 @@ ssh -N -L 19090:127.0.0.1:19090 user@server
 
 ### 2. 在 Windows 构建并连接
 
-在 MSVC 2022 x64 开发者命令提示符中执行。需要 Ninja 和 Qt 6.2+，包括 Widgets、Network、SerialBus、Sql、Test。预设使用 Qt 6.8.3，如安装位置不同，同步调整 PATH 与 CMAKE_PREFIX_PATH。
+在 MSVC 2022 x64 开发者命令提示符中执行。需要 Ninja 和 Qt 6.2+，包括 Widgets、Network、SerialBus、Sql、Concurrent、Test 和 QSQLITE 驱动。预设使用 Qt 6.8.3，如安装位置不同，同步调整 PATH 与 CMAKE_PREFIX_PATH。
 
 ```bat
 set "PATH=D:\Qt\6.8.3\msvc2022_64\bin;%PATH%"
@@ -74,6 +74,23 @@ ctest --preset linux-gcc-debug --output-on-failure
 ./build-linux-debug/apps/monitor/monitor --source node
 ```
 
+## W5 · 持久化与历史记录
+
+监控端默认将 `monitor.db` 写入当前用户的应用数据目录（Qt `AppLocalDataLocation`），`--source mock` 默认使用单独的 `demo.db`。实际路径显示在启动日志和「历史记录」按钮的悬浮提示中。需要指定文件时使用 `--db`，父目录须已存在。只使用内存时加 `--no-storage`，两项互斥。
+
+在仓库根目录连续运行下面两条命令。第一次退出时会排空队列，第二次可在「历史记录」中输入 `M01.temp` 查看两次运行的样本。留空查询全部指标，按时间倒序显示最新 200 条。Linux 代理的测点 ID 带节点前缀，例如混合配置中的 `WSL.gpu0.temp` 和单节点模式下的 `local.gpu0.temp`。
+
+```bat
+build-win-debug\apps\monitor\monitor.exe --source mock --db build-win-debug\demo.db --log-stdout --auto-quit-ms 3000
+build-win-debug\apps\monitor\monitor.exe --source mock --db build-win-debug\demo.db
+```
+
+- 写线程使用独立 SQLite 连接、WAL 和 `synchronous=FULL`。队列满 500 点或首条等待达到 200 ms 时提交，每次事务最多 500 点。退出时先停止采集，再排空队列、关闭连接并等待线程结束。
+- 队列容量 50,000 点，在途点另计。达到 40,000 点时界面警告。剩余空间不足时整批拒收并累计拒收数，实时曲线继续更新。写入失败会停止后续写入，显示原因和失败计数。退出码 1 表示启动失败，2 表示历史写入异常或发生拒收。
+- 样本按 `(run_id, seq)` 去重。断线时只标记过期，不把旧值重复写入历史。当前未启用自动清理，需留意磁盘空间。告警和连接事件表已预留。
+
+[W5 验收记录](docs/w5_storage.md) · [存储接口](src/storage/include/industrial/storage/sample_store.h)
+
 ## 可复现的故障场景
 
 在 **node_agent 终端**输入命令。GPU 索引从 0 开始。故障注入只改代理返回的数值，不操作 GPU 硬件或训练进程。
@@ -98,12 +115,14 @@ flowchart LR
     M["Modbus TCP 设备 / 模拟器"] --> C
     C --> B["最新快照 + 60 秒缓存"]
     B -->|"每 50 ms 读取"| G["Qt Widgets · QPainter 曲线"]
+    C --> Q["有界写队列"] --> W["批量写线程"] --> DB["SQLite WAL"]
+    DB --> R["后台只读查询"] --> G
 ```
 
 - [Linux 代理](apps/node_agent) 使用 POSIX 非阻塞套接字和 `poll` 服务多个客户端。GPU 查询通过独立子进程执行，超时后清理，主机采样继续。
 - [采集层](src/acquisition) 处理分帧、超时和连接状态。代理客户端每次发送 `GET\n`，收到一行数值型 JSON。每连接最多一个在途请求。
 - [监控服务](apps/monitor/monitor_service.cpp) 在工作线程内创建网络对象。连续 3 次采样失败或连接断开后按 1、2、4、8 秒退避，成功出数后重置。汇总层统一分配运行内样本序号。
-- [曲线控件](apps/monitor/trend_chart.cpp) 按像素列保留极小值和极大值，并维持时间顺序。采集频率与实际绘图帧率分别统计。写队列将在 W5 接入。
+- [曲线控件](apps/monitor/trend_chart.cpp) 按像素列保留极小值和极大值，并维持时间顺序。采集频率与实际绘图帧率分别统计。
 
 ## 里程碑
 
@@ -112,7 +131,8 @@ flowchart LR
 | W1～W2 | 跨平台构建、点表解码、Modbus TCP 和模拟器 | ✅ v0.1 |
 | W3 | Linux 代理、真实 GPU 采集、多节点故障隔离和重连 | ✅ |
 | W4 | 60 秒曲线、节流刷新、极值降采样和跨端验收 | ✅ v0.2 |
-| W5～W6 | SQLite WAL、背压、告警、回溯和 CSV 导出 | 计划中 |
+| W5 | SQLite WAL、背压、停机排空和跨运行历史查询 | ✅ |
+| W6 | 告警、时间回溯和 CSV 导出 | 计划中 |
 | W7～W9 | 存储基准、二进制分块、时间索引和崩溃恢复 | 计划中 |
 | W10 | 性能对照、稳态测试和发布打包 | 计划中 |
 

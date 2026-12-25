@@ -1,6 +1,8 @@
-find_package(Qt6 REQUIRED COMPONENTS Core Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
 add_library(monitor_runtime STATIC
+    history_dialog.cpp
+    history_dialog.h
     monitor_service.cpp
     monitor_service.h
     trend_chart.cpp
@@ -19,8 +21,9 @@ target_link_libraries(monitor_runtime
     PUBLIC
         industrial_core
         industrial_acquisition
+        industrial_storage
         Qt6::Widgets
-    PRIVATE industrial_options
+    PRIVATE industrial_options Qt6::Concurrent
 )
 
 add_executable(monitor main.cpp)
@@ -29,4 +32,5 @@ target_link_libraries(monitor PRIVATE monitor_runtime industrial_options)
 target_compile_definitions(monitor
     PRIVATE
         INDUSTRIAL_DEFAULT_CONFIG_PATH="${CMAKE_SOURCE_DIR}/configs/demo_single_motor.json"
+        INDUSTRIAL_VERSION="${PROJECT_VERSION}"
 )

@@ -5,7 +5,9 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QDir>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QString>
 #include <QTimer>
 
@@ -30,7 +32,7 @@ QString resolveConfigPath(const QString& explicit_path) {
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("IndustrialMonitor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.2.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(INDUSTRIAL_VERSION));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("GPU/Linux and Modbus TCP monitor"));
@@ -43,7 +45,9 @@ int main(int argc, char* argv[]) {
     const QCommandLineOption port_opt(QStringLiteral("port"), QStringLiteral("Single server port override."), QStringLiteral("port"));
     const QCommandLineOption log_stdout_opt(QStringLiteral("log-stdout"), QStringLiteral("Print communication logs to stdout."));
     const QCommandLineOption auto_quit_opt(QStringLiteral("auto-quit-ms"), QStringLiteral("Auto exit after N ms."), QStringLiteral("ms"), QStringLiteral("0"));
-    parser.addOptions({config_opt, source_opt, host_opt, port_opt, log_stdout_opt, auto_quit_opt});
+    const QCommandLineOption dbOpt("db", "SQLite history file (default: application data directory).", "path");
+    const QCommandLineOption noStorage("no-storage", "Disable persistent history for this session.");
+    parser.addOptions({config_opt, source_opt, host_opt, port_opt, log_stdout_opt, auto_quit_opt, dbOpt, noStorage});
     parser.process(app);
 
     const auto mode = parser.value(source_opt).toLower();
@@ -81,20 +85,53 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    QString databasePath;
+    if (parser.isSet(dbOpt)) {
+        if (parser.isSet(noStorage) || parser.value(dbOpt).trimmed().isEmpty()) {
+            std::cerr << "--db requires a file path and cannot be used with --no-storage.\n";
+            return 1;
+        }
+        databasePath = QFileInfo(parser.value(dbOpt)).absoluteFilePath();
+    } else if (!parser.isSet(noStorage)) {
+        const auto dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        if (dir.isEmpty() || !QDir().mkpath(dir)) {
+            std::cerr << "Cannot create history directory. Use --db PATH or --no-storage.\n";
+            return 1;
+        }
+        databasePath = QDir(dir).filePath(mode == "mock" ? "demo.db" : "monitor.db");
+    }
+
     MonitorService service(std::move(config));
     if (parser.isSet(log_stdout_opt)) {
         QObject::connect(&service, &MonitorService::logMessage, &app, [](const QString& line) {
             std::cout << line.toUtf8().toStdString() << '\n' << std::flush;
         });
     }
+    const auto started = service.start(databasePath);
+    if (!started.ok) {
+        std::cerr << "Cannot start monitor: " << started.error << "\nUse --db PATH or --no-storage.\n";
+        return 1;
+    }
     MainWindow window(&service);
     window.show();
-    service.start();
     bool ok_ms = false;
     const int auto_quit_ms = parser.value(auto_quit_opt).toInt(&ok_ms);
     if (ok_ms && auto_quit_ms > 0) {
         QTimer::singleShot(auto_quit_ms, &app, &QApplication::quit);
     }
 
-    return app.exec();
+    const int result = app.exec();
+    service.stop();
+    const auto stats = service.storageStats();
+    if (!databasePath.isEmpty() && parser.isSet(log_stdout_opt)) {
+        std::cout << "Storage committed=" << stats.committed << " duplicates=" << stats.duplicates
+                  << " pending=" << stats.queued + stats.inflight << " rejected=" << stats.rejected
+                  << " failed=" << stats.failed << '\n';
+    }
+    if (!stats.error.empty() || stats.failed || stats.rejected) {
+        std::cerr << "Incomplete history: " << stats.error << " rejected=" << stats.rejected
+                  << " failed=" << stats.failed << '\n';
+        return 2;
+    }
+    return result;
 }

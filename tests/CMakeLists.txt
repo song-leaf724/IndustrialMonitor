@@ -48,3 +48,9 @@ target_link_libraries(monitor_tests PRIVATE monitor_runtime Qt6::Test industrial
 target_compile_definitions(monitor_tests PRIVATE MIXED_CONFIG_PATH="${CMAKE_SOURCE_DIR}/configs/demo_mixed.json")
 add_test(NAME monitor_tests COMMAND monitor_tests)
 set_tests_properties(monitor_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+foreach(test_name IN ITEMS sqlite_store_tests storage_writer_tests)
+    add_executable(${test_name} ${test_name}.cpp)
+    target_link_libraries(${test_name} PRIVATE industrial_storage Qt6::Sql Qt6::Test industrial_options)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()

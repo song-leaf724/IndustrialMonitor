@@ -33,6 +33,8 @@ private:
     QLabel* acquisitionRate_ = nullptr;
     QLabel* refreshRate_ = nullptr;
     QLabel* totalSamples_ = nullptr;
+    QLabel* queueDepth_ = nullptr;
+    QLabel* storageSummary_ = nullptr;
     QPushButton* connectionButton_ = nullptr;
     QPushButton* pauseButton_ = nullptr;
     TrendChart* chart_ = nullptr;

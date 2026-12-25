@@ -8,6 +8,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimer>
+#include <QUuid>
 
 #include <algorithm>
 #include <chrono>
@@ -158,18 +159,28 @@ MonitorService::MonitorService(SystemConfig config, QObject* parent)
     history_.resize(views_.size());
 }
 
-void MonitorService::start() {
-    if (worker_) return;
-    worker_ = new QObject;
-    worker_->moveToThread(&thread_);
-    connect(&thread_, &QThread::started, worker_, [this] {
+Result<bool> MonitorService::start(const QString& databasePath) {
+    if (started_) return Result<bool>::failure("MonitorService already started");
+    if (!databasePath.isEmpty()) {
+        auto writer = std::make_unique<industrial::storage::StorageWriter>();
+        auto opened = writer->start(databasePath.toStdString());
+        if (!opened.ok) return opened;
+        writer_ = std::move(writer);
+        databasePath_ = databasePath;
+        runId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        enqueueLog(QStringLiteral("SQLite WAL · %1").arg(databasePath_));
+    }
+    started_ = true;
+    auto* worker = new QObject;
+    worker->moveToThread(&thread_);
+    connect(&thread_, &QThread::started, worker, [this, worker] {
         for (int i = 0; i < static_cast<int>(config_.devices.size()); ++i) {
-            auto* session = new NodeSession(*this, i, worker_);
+            auto* session = new NodeSession(*this, i, worker);
             sessions_.insert(QString::fromStdString(config_.devices.at(i).device_id), session);
             session->setRunning(true);
         }
     }, Qt::DirectConnection);
-    connect(this, &MonitorService::commandsReady, worker_, [this] {
+    connect(this, &MonitorService::commandsReady, worker, [this] {
         QMap<QString, bool> pending;
         {
             std::lock_guard lock(mutex_);
@@ -179,10 +190,10 @@ void MonitorService::start() {
             if (auto* session = sessions_.value(it.key())) session->setRunning(it.value());
         }
     }, Qt::QueuedConnection);
-    connect(&thread_, &QThread::finished, worker_, [this] {
+    connect(&thread_, &QThread::finished, worker, [this] {
         for (auto* session : std::as_const(sessions_)) session->setRunning(false);
     }, Qt::DirectConnection);
-    connect(&thread_, &QThread::finished, worker_, &QObject::deleteLater);
+    connect(&thread_, &QThread::finished, worker, &QObject::deleteLater);
     auto* logTimer = new QTimer(this);
     connect(logTimer, &QTimer::timeout, this, [this] {
         QStringList pending;
@@ -194,16 +205,27 @@ void MonitorService::start() {
     });
     logTimer->start(50);
     thread_.start();
+    return Result<bool>::success(true);
 }
 
 MonitorService::~MonitorService() {
-    if (!worker_) return;
+    stop();
+}
+
+void MonitorService::stop() {
+    if (!started_) return;
     thread_.quit();
     thread_.wait();
+    // No more producers. Drain the tail batch before closing the SQLite connection.
+    if (writer_) writer_->stop();
+}
+
+industrial::storage::WriterStats MonitorService::storageStats() const {
+    return writer_ ? writer_->stats() : industrial::storage::WriterStats{};
 }
 
 void MonitorService::setRunning(const QString& nodeId, bool running) {
-    if (!worker_) return;
+    if (!thread_.isRunning()) return;
     std::unique_lock lock(mutex_);
     const bool wake = commands_.isEmpty();
     commands_.insert(nodeId, running);
@@ -267,6 +289,9 @@ void MonitorService::changeState(int index, QString status, bool running, bool i
 }
 
 void MonitorService::publish(int index, QVector<Reading> batch) {
+    std::vector<industrial::storage::StoredSample> rows;
+    const auto& device = config_.devices.at(index);
+    if (writer_) rows.reserve(batch.size());
     std::unique_lock lock(mutex_);
     auto& view = views_[index];
     const bool recovered = view.status != QStringLiteral("在线");
@@ -277,6 +302,14 @@ void MonitorService::publish(int index, QVector<Reading> batch) {
     const auto now = timelineMs();
     for (auto& reading : batch) {
         reading.seq = ++nextSeq_;
+        if (writer_) {
+            // Modbus point IDs are already global. Node metrics are local to each agent.
+            auto point = reading.key.toStdString();
+            if (device.protocol == "node") point = device.device_id + "." + point;
+            rows.push_back({runId_, device.device_id,
+                            {std::move(point), reading.tsMs, reading.seq, reading.value, SampleQuality::Good},
+                            reading.label.toStdString(), reading.unit.toStdString()});
+        }
         append(index, reading.key, {now, reading.value, false});
         present.insert(reading.key);
     }
@@ -290,5 +323,6 @@ void MonitorService::publish(int index, QVector<Reading> batch) {
     view.readings = std::move(batch);
     const auto id = view.id;
     lock.unlock();
+    if (writer_) writer_->enqueue(std::move(rows));
     if (recovered) enqueueLog(QString("[%1] 在线").arg(id));
 }
