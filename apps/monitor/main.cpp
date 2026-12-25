@@ -1,20 +1,16 @@
 #include "industrial/core/config_loader.h"
 #include "main_window.h"
-#include "mock_data_source.h"
-#include "modbus_data_source.h"
+#include "monitor_service.h"
 
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QFileInfo>
-#include <QMetaType>
 #include <QString>
 #include <QTimer>
-#include <QVector>
 
 #include <iostream>
-#include <memory>
-#include <vector>
+#include <utility>
 
 namespace {
 
@@ -36,76 +32,64 @@ int main(int argc, char* argv[]) {
     QCoreApplication::setApplicationName(QStringLiteral("IndustrialMonitor"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.2.0"));
 
-    qRegisterMetaType<industrial::core::Sample>("industrial::core::Sample");
-    qRegisterMetaType<QVector<industrial::core::Sample>>("QVector<industrial::core::Sample>");
-    qRegisterMetaType<industrial::acquisition::ConnectionState>("industrial::acquisition::ConnectionState");
-
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Industrial motor monitoring client (W2 Modbus TCP)"));
+    parser.setApplicationDescription(QStringLiteral("GPU/Linux and Modbus TCP monitor"));
     parser.addHelpOption();
     parser.addVersionOption();
 
     const QCommandLineOption config_opt(QStringLiteral("config"), QStringLiteral("Path to JSON config file."), QStringLiteral("path"));
-    const QCommandLineOption source_opt(QStringLiteral("source"), QStringLiteral("Data source: modbus|mock."), QStringLiteral("type"), QStringLiteral("modbus"));
-    const QCommandLineOption host_opt(QStringLiteral("host"), QStringLiteral("Modbus server host override."), QStringLiteral("ip"));
-    const QCommandLineOption port_opt(QStringLiteral("port"), QStringLiteral("Modbus server port override."), QStringLiteral("port"));
+    const QCommandLineOption source_opt(QStringLiteral("source"), QStringLiteral("Data source: auto|node|modbus|mock."), QStringLiteral("type"), QStringLiteral("auto"));
+    const QCommandLineOption host_opt(QStringLiteral("host"), QStringLiteral("Single server host override."), QStringLiteral("ip"));
+    const QCommandLineOption port_opt(QStringLiteral("port"), QStringLiteral("Single server port override."), QStringLiteral("port"));
     const QCommandLineOption log_stdout_opt(QStringLiteral("log-stdout"), QStringLiteral("Print communication logs to stdout."));
     const QCommandLineOption auto_quit_opt(QStringLiteral("auto-quit-ms"), QStringLiteral("Auto exit after N ms."), QStringLiteral("ms"), QStringLiteral("0"));
     parser.addOptions({config_opt, source_opt, host_opt, port_opt, log_stdout_opt, auto_quit_opt});
     parser.process(app);
 
-    const QString config_path = resolveConfigPath(parser.value(config_opt));
-    const auto cfg_result = industrial::core::loadConfigFromFile(config_path.toUtf8().toStdString());
-    if (!cfg_result.ok) {
-        std::cerr << "Config error: " << cfg_result.error << '\n';
-        return 1;
-    }
-
-    auto device = cfg_result.value.devices.front();
-    if (parser.isSet(host_opt)) {
-        device.host = parser.value(host_opt).toUtf8().toStdString();
-    }
-    if (parser.isSet(port_opt)) {
-        bool ok = false;
-        const uint p = parser.value(port_opt).toUInt(&ok);
-        if (!ok || p == 0 || p > 65535) {
-            std::cerr << "Invalid --port value\n";
+    const auto mode = parser.value(source_opt).toLower();
+    industrial::core::SystemConfig config;
+    if (mode == "node" && !parser.isSet(config_opt)) {
+        config.devices.push_back({"local", "Linux", "127.0.0.1", 19090, 1, 1000, "node"});
+    } else {
+        auto result = industrial::core::loadConfigFromFile(resolveConfigPath(parser.value(config_opt)).toStdString());
+        if (!result.ok) {
+            std::cerr << "Config error: " << result.error << '\n';
             return 1;
         }
-        device.port = static_cast<std::uint16_t>(p);
+        config = std::move(result.value);
+        for (auto& device : config.devices) {
+            if (mode == "mock" && device.protocol == "modbus") device.protocol = "mock";
+            if (mode != "auto" && mode.toStdString() != device.protocol) {
+                std::cerr << "Invalid --source or protocol mismatch. Use auto for mixed configurations.\n";
+                return 1;
+            }
+        }
     }
-
-    std::vector<industrial::core::PointConfig> device_points;
-    for (const auto& pt : cfg_result.value.points) {
-        if (pt.device_id == device.device_id) {
-            device_points.push_back(pt);
+    if (parser.isSet(host_opt) || parser.isSet(port_opt)) {
+        if (config.devices.size() != 1) {
+            std::cerr << "Host/port overrides require a single node.\n";
+            return 1;
+        }
+        auto& device = config.devices.front();
+        if (parser.isSet(host_opt)) device.host = parser.value(host_opt).toStdString();
+        if (parser.isSet(port_opt)) {
+            device.port = parser.value(port_opt).toUShort();
+            if (device.port == 0) {
+                std::cerr << "Invalid --port value\n";
+                return 1;
+            }
         }
     }
 
-    std::unique_ptr<MotorDataSource> data_source;
-    const QString source_mode = parser.value(source_opt).toLower();
-    if (source_mode == QStringLiteral("mock")) {
-        data_source = std::make_unique<MockDataSource>(device, device_points);
-    } else if (source_mode == QStringLiteral("modbus")) {
-        data_source = std::make_unique<ModbusDataSource>(device, device_points);
-    } else {
-        std::cerr << "Invalid --source (expected modbus|mock)\n";
-        return 1;
-    }
-
+    MonitorService service(std::move(config));
     if (parser.isSet(log_stdout_opt)) {
-        QObject::connect(data_source.get(), &MotorDataSource::logMessage, [](const QString& line) {
+        QObject::connect(&service, &MonitorService::logMessage, &app, [](const QString& line) {
             std::cout << line.toUtf8().toStdString() << '\n' << std::flush;
         });
-        QObject::connect(data_source.get(), &MotorDataSource::statusChanged, [](const QString& status) {
-            std::cout << "[STATUS] " << status.toUtf8().toStdString() << '\n' << std::flush;
-        });
     }
-
-    MainWindow window(device, device_points, data_source.get());
+    MainWindow window(&service);
     window.show();
-    data_source->start();
-
+    service.start();
     bool ok_ms = false;
     const int auto_quit_ms = parser.value(auto_quit_opt).toInt(&ok_ms);
     if (ok_ms && auto_quit_ms > 0) {

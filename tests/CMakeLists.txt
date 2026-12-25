@@ -38,3 +38,13 @@ target_link_libraries(modbus_tests
 )
 
 add_test(NAME modbus_tests COMMAND modbus_tests)
+
+add_executable(telemetry_tests telemetry_tests.cpp)
+target_link_libraries(telemetry_tests PRIVATE industrial_acquisition Qt6::Test industrial_options)
+add_test(NAME telemetry_tests COMMAND telemetry_tests)
+
+add_executable(monitor_tests monitor_tests.cpp)
+target_link_libraries(monitor_tests PRIVATE monitor_runtime Qt6::Test industrial_options)
+target_compile_definitions(monitor_tests PRIVATE MIXED_CONFIG_PATH="${CMAKE_SOURCE_DIR}/configs/demo_mixed.json")
+add_test(NAME monitor_tests COMMAND monitor_tests)
+set_tests_properties(monitor_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

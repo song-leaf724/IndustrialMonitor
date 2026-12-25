@@ -47,6 +47,7 @@ struct DeviceConfig {
     std::uint16_t port = 0;
     std::uint8_t unit_id = 1;
     std::int32_t poll_ms = 200;
+    std::string protocol = "modbus";
 };
 
 struct PointConfig {

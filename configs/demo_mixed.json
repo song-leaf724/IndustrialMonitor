@@ -1,0 +1,55 @@
+{
+  "devices": [
+    {"device_id": "WSL", "protocol": "node", "host": "127.0.0.1", "port": 19090, "poll_ms": 1000},
+    {
+      "device_id": "M01",
+      "name": "1号主驱动电机",
+      "host": "127.0.0.1",
+      "port": 15020,
+      "unit_id": 1,
+      "poll_ms": 200
+    }
+  ],
+  "points": [
+    {
+      "point_id": "M01.temp",
+      "device_id": "M01",
+      "code": "temp",
+      "name": "绕组温度",
+      "offset": 0,
+      "type": "int16",
+      "scale": 0.1,
+      "unit": "℃"
+    },
+    {
+      "point_id": "M01.rpm",
+      "device_id": "M01",
+      "code": "rpm",
+      "name": "电机转速",
+      "offset": 1,
+      "type": "uint16",
+      "scale": 1.0,
+      "unit": "rpm"
+    },
+    {
+      "point_id": "M01.current",
+      "device_id": "M01",
+      "code": "current",
+      "name": "工作电流",
+      "offset": 2,
+      "type": "uint16",
+      "scale": 0.01,
+      "unit": "A"
+    },
+    {
+      "point_id": "M01.vibration",
+      "device_id": "M01",
+      "code": "vibration",
+      "name": "振动速度",
+      "offset": 3,
+      "type": "uint16",
+      "scale": 0.01,
+      "unit": "mm/s"
+    }
+  ]
+}

@@ -97,9 +97,6 @@ Result<SystemConfig> loadConfigFromJson(std::string_view json_utf8) {
     if (devices_arr.isEmpty()) {
         return Result<SystemConfig>::failure("'devices' array must not be empty");
     }
-    if (points_arr.isEmpty()) {
-        return Result<SystemConfig>::failure("'points' array must not be empty");
-    }
 
     SystemConfig config;
     std::set<std::string> device_ids;
@@ -112,6 +109,12 @@ Result<SystemConfig> loadConfigFromJson(std::string_view json_utf8) {
         }
         const QJsonObject d_obj = devices_arr.at(i).toObject();
         DeviceConfig dev;
+        if (d_obj.contains("protocol")) {
+            if (!readNonEmptyString(d_obj, "protocol", dev.protocol) ||
+                (dev.protocol != "node" && dev.protocol != "modbus")) {
+                return Result<SystemConfig>::failure("Expected protocol 'node' or 'modbus'");
+            }
+        }
 
         if (!readNonEmptyString(d_obj, "device_id", dev.device_id)) {
             return Result<SystemConfig>::failure("Device missing valid 'device_id'");
@@ -135,8 +138,8 @@ Result<SystemConfig> loadConfigFromJson(std::string_view json_utf8) {
         }
         dev.port = static_cast<std::uint16_t>(port);
 
-        std::int64_t unit_id = 0;
-        if (!readBoundedInt(d_obj, "unit_id", 1, 247, unit_id)) {
+        std::int64_t unit_id = 1;
+        if (dev.protocol == "modbus" && !readBoundedInt(d_obj, "unit_id", 1, 247, unit_id)) {
             return Result<SystemConfig>::failure("Device has invalid 'unit_id' (expected 1..247): " + dev.device_id);
         }
         dev.unit_id = static_cast<std::uint8_t>(unit_id);
@@ -209,6 +212,13 @@ Result<SystemConfig> loadConfigFromJson(std::string_view json_utf8) {
         config.points.push_back(std::move(pt));
     }
 
+    for (const auto& dev : config.devices) {
+        const auto it = device_offsets.lower_bound({dev.device_id, 0});
+        const bool has_points = it != device_offsets.end() && it->first == dev.device_id;
+        if (has_points != (dev.protocol == "modbus")) {
+            return Result<SystemConfig>::failure("Only Modbus devices require a register map: " + dev.device_id);
+        }
+    }
     return Result<SystemConfig>::success(std::move(config));
 }
 

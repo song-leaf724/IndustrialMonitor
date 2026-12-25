@@ -1,6 +1,8 @@
 find_package(Qt6 REQUIRED COMPONENTS Core Network SerialBus)
 
 add_library(industrial_acquisition STATIC
+    include/industrial/acquisition/telemetry_client.h
+    src/telemetry_client.cpp
     include/industrial/acquisition/modbus_device_client.h
     src/modbus_device_client.cpp
 )

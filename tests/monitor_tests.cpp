@@ -1,0 +1,217 @@
+#include "industrial/core/config_loader.h"
+#include "main_window.h"
+#include "monitor_service.h"
+#include "trend_chart.h"
+
+#include <QComboBox>
+#include <QModbusTcpServer>
+#include <QPointer>
+#include <QPushButton>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTimer>
+#include <QtTest/QtTest>
+#include <algorithm>
+
+using namespace industrial::core;
+
+namespace {
+SystemConfig testConfig(quint16 port) {
+    return {{{"agent", "agent", "127.0.0.1", port, 1, 40, "node"},
+             {"motor", "motor", "127.0.0.1", 15020, 1, 40, "mock"}},
+            {{"motor.temp", "motor", "temp", "温度", 0, RegisterDataType::Int16, 0.1, "℃"}}};
+}
+
+class TestAgent : public QTcpServer {
+public:
+    TestAgent() {
+        connect(this, &QTcpServer::newConnection, this, [this] {
+            auto* socket = nextPendingConnection();
+            peer = socket;
+            connect(socket, &QTcpSocket::readyRead, socket, [this, socket] {
+                if (socket->readAll() == "GET\n" && !response.isEmpty()) socket->write(response);
+            });
+        });
+    }
+    QByteArray response = "{\"host.cpu_util\":15,\"gpu0.temp\":62}\n";
+    QPointer<QTcpSocket> peer;
+};
+}
+
+class MonitorTests final : public QObject {
+    Q_OBJECT
+private slots:
+    void config() {
+        const auto result = loadConfigFromFile(MIXED_CONFIG_PATH);
+        QVERIFY(result.ok);
+        QCOMPARE(result.value.devices.size(), std::size_t{2});
+        QCOMPARE(result.value.devices[0].protocol, std::string("node"));
+        QCOMPARE(result.value.devices[1].protocol, std::string("modbus"));
+        QVERIFY(!loadConfigFromJson(R"({"devices":[{"protocol":"bad"}],"points":[]})").ok);
+    }
+
+    void extremesAndGaps() {
+        const auto reduced = TrendChart::downsample(
+            {{0, 1, false}, {1, 7, false}, {2, -8, false}, {3, 0, true},
+             {4, 2, false}, {5, 12, false}, {6, 6, false}, {101, 1000, false}}, 0, 100, 1);
+        QCOMPARE(reduced.size(), 5);
+        QCOMPARE(reduced[0].value, 7.);
+        QCOMPARE(reduced[1].value, -8.);
+        QVERIFY(reduced[2].gap);
+        QCOMPARE(reduced[3].value, 2.);
+        QCOMPARE(reduced[4].value, 12.);
+    }
+
+    void isolationAndRecovery() {
+        TestAgent agent;
+        QVERIFY(agent.listen(QHostAddress::LocalHost));
+        const auto port = agent.serverPort();
+        MonitorService service(testConfig(port));
+        service.start();
+        QTRY_VERIFY(service.snapshot()[0].samples >= 2 && service.snapshot()[1].samples >= 1);
+        const auto views = service.snapshot();
+        QVERIFY(views[0].readings[0].seq != views[1].readings[0].seq);
+
+        agent.response = "{\"host.cpu_util\":16}\n";
+        QTRY_VERIFY(service.snapshot()[0].readings.last().stale);
+        QCOMPARE(service.snapshot()[0].readings.last().value, 62.);
+        QVERIFY(!service.snapshot()[0].readings.first().stale);
+        agent.close();
+        agent.peer->abort();
+        QTRY_VERIFY(service.snapshot()[0].status.startsWith("等待重连"));
+        QVERIFY(service.snapshot()[0].readings.first().stale);
+        const auto n = service.snapshot()[1].batches;
+        QTRY_VERIFY(service.snapshot()[1].batches > n + 2);
+        agent.response = "{\"host.cpu_util\":12,\"gpu0.temp\":71}\n";
+        QVERIFY(agent.listen(QHostAddress::LocalHost, port));
+        QTRY_COMPARE_WITH_TIMEOUT(service.snapshot()[0].status, QString("在线"), 10000);
+        const auto history = service.history("agent", "gpu0.temp");
+        QVERIFY(history.size() >= 3);
+        QCOMPARE(history.last().value, 71.);
+        QVERIFY(std::any_of(history.cbegin(), history.cend(), [](auto p) { return p.gap; }));
+        service.setRunning("agent", false);
+        QTRY_VERIFY(!service.snapshot()[0].running);
+        QVERIFY(service.snapshot()[0].readings.first().stale);
+        service.setRunning("agent", true);
+        QTRY_COMPARE(service.snapshot()[0].status, QString("在线"));
+    }
+
+    void threeTimeouts() {
+        TestAgent agent;
+        agent.response.clear();
+        QVERIFY(agent.listen(QHostAddress::LocalHost));
+        MonitorService service(testConfig(agent.serverPort()));
+        service.start();
+        QTRY_VERIFY(service.snapshot()[0].status.endsWith("1/3"));
+        QTRY_VERIFY(service.snapshot()[0].status.endsWith("2/3"));
+        QTRY_VERIFY(service.snapshot()[0].status.contains("等待重连"));
+        QVERIFY(service.snapshot()[1].batches > 10);
+        agent.response = "{\"gpu0.temp\":40}\n";
+        QTRY_VERIFY(service.snapshot()[0].batches > 0);
+    }
+
+    void dashboard() {
+        TestAgent agent;
+        QVERIFY(agent.listen(QHostAddress::LocalHost));
+        MonitorService service(testConfig(agent.serverPort()));
+        MainWindow window(&service);
+        window.show();
+        service.start();
+        auto* nodes = window.findChild<QComboBox*>("nodeSelector");
+        auto* groups = window.findChild<QComboBox*>("groupSelector");
+        auto* pause = window.findChild<QPushButton*>("pauseButton");
+        auto* chart = window.findChild<TrendChart*>();
+        auto* timer = window.findChild<QTimer*>("refreshTimer");
+        QVERIFY(nodes && groups && pause && chart && timer);
+        QCOMPARE(timer->interval(), 50);
+        QTRY_COMPARE(groups->count(), 2);
+        groups->setCurrentIndex(groups->findData("gpu0"));
+        QTRY_VERIFY(chart->renderedFrames() >= 3);
+        pause->click();
+        QTest::qWait(100);
+        const auto frames = chart->renderedFrames();
+        const auto batches = service.snapshot()[0].batches;
+        QTRY_VERIFY(service.snapshot()[0].batches >= batches + 4);
+        QCOMPARE(chart->renderedFrames(), frames);
+        pause->click();
+        QTRY_VERIFY(chart->renderedFrames() > frames);
+        nodes->setCurrentIndex(1);
+        window.resize(960, 650);
+        QTRY_COMPARE(groups->count(), 1);
+        QCOMPARE(groups->currentData().toString(), QString("电机"));
+    }
+
+    // Opt-in integration run against a live WSL agent. The motor is taken
+    // offline for 30 s while the other node and the dashboard keep running.
+    void liveDashboard() {
+        const int seconds = qEnvironmentVariableIntValue("MONITOR_SOAK_SECONDS");
+        if (seconds < 60) QSKIP("Set MONITOR_SOAK_SECONDS >= 60 and run node_agent --simulate-gpus 3");
+        auto result = loadConfigFromFile(MIXED_CONFIG_PATH);
+        QVERIFY(result.ok);
+        auto config = std::move(result.value);
+        if (qEnvironmentVariableIsSet("MONITOR_AGENT_PORT")) {
+            config.devices[0].port = qEnvironmentVariable("MONITOR_AGENT_PORT").toUShort();
+            QVERIFY(config.devices[0].port != 0);
+        }
+        QTcpServer probe;
+        QVERIFY(probe.listen(QHostAddress::LocalHost, 0));
+        config.devices[1].port = probe.serverPort();
+        probe.close();
+        QModbusTcpServer motor;
+        motor.setServerAddress(1);
+        QModbusDataUnitMap map;
+        map.insert(QModbusDataUnit::HoldingRegisters, QModbusDataUnit(QModbusDataUnit::HoldingRegisters, 0, 4));
+        QVERIFY(motor.setMap(map));
+        motor.setConnectionParameter(QModbusDevice::NetworkAddressParameter, "127.0.0.1");
+        motor.setConnectionParameter(QModbusDevice::NetworkPortParameter, config.devices[1].port);
+        QVERIFY(motor.connectDevice());
+        MonitorService service(std::move(config));
+        MainWindow window(&service);
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.show();
+        service.start();
+        auto* nodes = window.findChild<QComboBox*>("nodeSelector");
+        auto* groups = window.findChild<QComboBox*>("groupSelector");
+        auto* pause = window.findChild<QPushButton*>("pauseButton");
+        auto* chart = window.findChild<TrendChart*>();
+        QVERIFY(nodes && groups && pause && chart);
+        QTRY_VERIFY_WITH_TIMEOUT(groups->count() >= 5, 12000);
+        QTRY_VERIFY(service.snapshot()[1].samples > 0);
+        groups->setCurrentIndex(groups->findData("gpu1"));
+        QElapsedTimer elapsed;
+        elapsed.start();
+        quint64 last = 0;
+        for (int t = 1; t <= seconds; ++t) {
+            const auto wait = t * 1000 - elapsed.elapsed();
+            if (wait > 0) QTest::qWait(static_cast<int>(wait));
+            const auto state = service.snapshot();
+            if (t == 4) motor.disconnectDevice();
+            if (t == 6) QVERIFY(state[1].readings.first().stale);
+            if (t == 34) {
+                QVERIFY(state[1].readings.first().stale);
+                QVERIFY(motor.connectDevice());
+            }
+            if (t == 44) QVERIFY(!state[1].readings.first().stale);
+            if (t == 10 || t == 15) pause->click();
+            if (t == 59 && qEnvironmentVariableIsSet("MONITOR_SCREENSHOT"))
+                QVERIFY(window.grab().save(qEnvironmentVariable("MONITOR_SCREENSHOT")));
+            if (t % 10 == 0) {
+                QVERIFY(state[0].batches > last);
+                last = state[0].batches;
+                nodes->setCurrentIndex((t / 10) % 3 == 0 ? 1 : 0);
+                window.resize(t % 20 == 0 ? 1080 : 1250, 720);
+            }
+            if (t % 10 == 2 && groups->count() >= 5) groups->setCurrentIndex((t / 10) % 5);
+            if (t % 60 == 0 || t == 44 || t == seconds) {
+                qInfo() << t << "s, agent batches" << last << "motor batches" << state[1].batches
+                        << "rendered frames" << chart->renderedFrames();
+            }
+        }
+        const auto recent = service.history("WSL", "gpu0.temp");
+        QVERIFY(!recent.isEmpty() && recent.size() <= 62);
+        QVERIFY(chart->renderedFrames() > static_cast<quint64>(seconds * 10));
+    }
+};
+
+QTEST_MAIN(MonitorTests)
+#include "monitor_tests.moc"

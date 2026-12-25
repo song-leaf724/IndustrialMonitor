@@ -23,5 +23,4 @@ private slots:
 
 private:
     industrial::acquisition::ModbusDeviceClient client_;
-    bool was_connected_ = false;
 };

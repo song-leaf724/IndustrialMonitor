@@ -23,5 +23,6 @@ signals:
     void samplesReceived(const QVector<industrial::core::Sample>& samples);
     void statusChanged(const QString& status);
     void connectionLost(const QString& reason);
+    void pollFailed(const QString& reason);
     void logMessage(const QString& line);
 };

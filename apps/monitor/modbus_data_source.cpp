@@ -13,9 +13,7 @@ ModbusDataSource::ModbusDataSource(
     connect(&client_, &industrial::acquisition::ModbusDeviceClient::connectionStateChanged,
             this, &ModbusDataSource::onClientStateChanged);
     connect(&client_, &industrial::acquisition::ModbusDeviceClient::pollError,
-            this, [this](const QString& reason) {
-                emit connectionLost(reason);
-            });
+            this, &MotorDataSource::pollFailed);
 }
 
 void ModbusDataSource::start() {
@@ -39,20 +37,17 @@ void ModbusDataSource::onClientStateChanged(
         emit statusChanged(QStringLiteral("连接中 — %1").arg(detail));
         break;
     case ConnectionState::Connected:
-        was_connected_ = true;
         emit statusChanged(QStringLiteral("在线 (Modbus TCP) — %1").arg(detail));
         break;
     case ConnectionState::Disconnected:
         emit statusChanged(QStringLiteral("离线 — %1").arg(detail));
-        if (was_connected_) {
-            was_connected_ = false;
-            emit connectionLost(detail);
-        }
+        emit connectionLost(detail);
         break;
     case ConnectionState::Error:
         emit statusChanged(QStringLiteral("通信错误 — %1").arg(detail));
-        was_connected_ = false;
-        emit connectionLost(detail);
+        if (!client_.isActive()) {
+            emit connectionLost(detail);
+        }
         break;
     }
 }
