@@ -10,7 +10,7 @@ class TrendChart final : public QWidget {
 public:
     static constexpr qint64 windowMs = 60'000;
 
-    explicit TrendChart(QWidget* parent = nullptr);
+    explicit TrendChart(QWidget* parent = nullptr, bool alarmMode = false);
 
     // Input points are in arrival order, with gap markers between valid runs.
     // Retain the extremes in arrival order for each pixel column in each run.
@@ -24,6 +24,7 @@ protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
+    bool alarmMode_;
     QVector<TrendPoint> points_;
     qint64 endMs_ = 0;
     QString unit_;

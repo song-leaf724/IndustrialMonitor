@@ -1,6 +1,7 @@
 #include "main_window.h"
 
 #include "history_dialog.h"
+#include "alarm_dialog.h"
 #include "monitor_service.h"
 #include "trend_chart.h"
 
@@ -141,6 +142,29 @@ void MainWindow::buildUi() {
     title->setObjectName(QStringLiteral("dashboardTitle"));
     header->addWidget(title);
     header->addStretch();
+    if (service_) {
+        auto* alarms = new QPushButton(central);
+        alarms->setObjectName("alarmButton");
+        const auto updateAlarms = [this, alarms] {
+            int active = 0, pending = 0;
+            for (const auto& view : service_->alarmSnapshot()) {
+                if (!view.live) continue;
+                ++active;
+                if (!view.event.ack_ms) ++pending;
+            }
+            alarms->setText(active ? QStringLiteral("告警 %1 · 待确认 %2").arg(active).arg(pending)
+                                   : QStringLiteral("告警记录"));
+            alarms->setStyleSheet(pending ? QStringLiteral("color: #be123c; font-weight: 600;") : QString{});
+        };
+        connect(service_, &MonitorService::alarmsChanged, this, updateAlarms);
+        updateAlarms();
+        connect(alarms, &QPushButton::clicked, this, [this] {
+            auto* dialog = new AlarmDialog(*service_, this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->open();
+        });
+        header->addWidget(alarms);
+    }
     auto* historyButton = new QPushButton(QStringLiteral("历史记录"), central);
     historyButton->setObjectName("historyButton");
     historyButton->setEnabled(service_ && !service_->databasePath().isEmpty());
@@ -384,7 +408,8 @@ void MainWindow::refreshStats(quint64 batches, quint64 samples) {
     if (service_ && !service_->databasePath().isEmpty()) {
         const auto s = service_->storageStats();
         queueDepth_->setText(QStringLiteral("%1 / %2").arg(s.queued).arg(s.capacity));
-        const bool loss = s.rejected || s.failed || !s.error.empty();
+        const auto alarmError = service_->alarmError();
+        const bool loss = s.rejected || s.failed || !s.error.empty() || !alarmError.isEmpty();
         const auto state = loss ? QStringLiteral("写入异常") :
             s.warning ? QStringLiteral("队列已达 80%") : QStringLiteral("SQLite WAL");
         const auto style = loss ? QStringLiteral("color: #b91c1c; font-weight: 600;") :
@@ -392,7 +417,7 @@ void MainWindow::refreshStats(quint64 batches, quint64 samples) {
         if (storageSummary_->styleSheet() != style) storageSummary_->setStyleSheet(style);
         storageSummary_->setText(QStringLiteral("%1   ·   已提交 %2   ·   在途 %3   ·   重复 %4   ·   拒收 %5   ·   失败 %6   %7")
             .arg(state).arg(s.committed).arg(s.inflight).arg(s.duplicates).arg(s.rejected)
-            .arg(s.failed).arg(QString::fromStdString(s.error)));
+            .arg(s.failed).arg(QString::fromStdString(s.error) + alarmError));
     }
     if (rateClock_.elapsed() < 1000) {
         return;

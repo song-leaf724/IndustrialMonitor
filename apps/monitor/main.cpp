@@ -122,6 +122,10 @@ int main(int argc, char* argv[]) {
 
     const int result = app.exec();
     service.stop();
+    if (!service.alarmError().isEmpty()) {
+        std::cerr << "Incomplete alarm history: " << service.alarmError().toStdString() << '\n';
+        return 2;
+    }
     const auto stats = service.storageStats();
     if (!databasePath.isEmpty() && parser.isSet(log_stdout_opt)) {
         std::cout << "Storage committed=" << stats.committed << " duplicates=" << stats.duplicates

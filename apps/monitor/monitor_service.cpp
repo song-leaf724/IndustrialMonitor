@@ -5,6 +5,7 @@
 #include "modbus_data_source.h"
 
 #include <QDateTime>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimer>
@@ -18,13 +19,18 @@ using industrial::acquisition::TelemetryClient;
 using namespace industrial::core;
 
 namespace {
-QVector<Reading> decodeTelemetry(const QMap<QString, double>& fields) {
-    struct Metric { QString label, unit; };
+constexpr std::size_t alarmLimit = 500;
+struct Metric { QString label, unit; };
+Metric metricInfo(const QString& suffix) {
     static const QMap<QString, Metric> metrics{
         {"cpu_util", {"CPU 利用率", "%"}}, {"mem_used_gb", {"已用内存", "GiB"}},
         {"load_1m", {"1 分钟负载", ""}}, {"temp", {"温度", "℃"}},
         {"util", {"GPU 利用率", "%"}}, {"vram_used_gb", {"已用显存", "GiB"}},
         {"vram_total_gb", {"总显存", "GiB"}}, {"power_w", {"功耗", "W"}}};
+    return metrics.value(suffix);
+}
+
+QVector<Reading> decodeTelemetry(const QMap<QString, double>& fields) {
     // Only retain known, bounded series even if a peer keeps inventing keys.
     static const QRegularExpression valid(
         R"(^(host\.(cpu_util|mem_used_gb|load_1m)|gpu(0|[1-9][0-9]{0,2})\.(temp|util|vram_used_gb|vram_total_gb|power_w))$)");
@@ -33,7 +39,7 @@ QVector<Reading> decodeTelemetry(const QMap<QString, double>& fields) {
     for (auto it = fields.cbegin(); it != fields.cend(); ++it) {
         const auto& key = it.key();
         if (!valid.match(key).hasMatch()) continue;
-        const auto metric = metrics.value(key.section('.', 1));
+        const auto metric = metricInfo(key.section('.', 1));
         batch.push_back({key, key.section('.', 0, 0), metric.label, metric.unit, it.value(), now});
     }
     return batch;
@@ -165,6 +171,12 @@ Result<bool> MonitorService::start(const QString& databasePath) {
         auto writer = std::make_unique<industrial::storage::StorageWriter>();
         auto opened = writer->start(databasePath.toStdString());
         if (!opened.ok) return opened;
+        auto prior = industrial::storage::loadAlarms(databasePath.toStdString(), alarmLimit);
+        if (!prior.ok) return Result<bool>::failure(prior.error);
+        auto alarmsOpened = alarmStore_.start(databasePath.toStdString());
+        if (!alarmsOpened.ok) return alarmsOpened;
+        // An unclosed event from an earlier process has no live timer here.
+        for (auto& event : prior.value) alarms_.push_back({std::move(event), false});
         writer_ = std::move(writer);
         databasePath_ = databasePath;
         runId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
@@ -218,6 +230,7 @@ void MonitorService::stop() {
     thread_.wait();
     // No more producers. Drain the tail batch before closing the SQLite connection.
     if (writer_) writer_->stop();
+    alarmStore_.stop();
 }
 
 industrial::storage::WriterStats MonitorService::storageStats() const {
@@ -271,6 +284,10 @@ void MonitorService::append(int index, const QString& key, TrendPoint point) {
 }
 
 void MonitorService::changeState(int index, QString status, bool running, bool invalidate) {
+    if (invalidate && engines_.contains(index)) {
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        for (auto& [gpu, engine] : engines_.at(index)) applyChanges(engine.disconnect(now));
+    }
     std::unique_lock lock(mutex_);
     auto& view = views_[index];
     view.running = running;
@@ -291,6 +308,7 @@ void MonitorService::changeState(int index, QString status, bool running, bool i
 void MonitorService::publish(int index, QVector<Reading> batch) {
     std::vector<industrial::storage::StoredSample> rows;
     const auto& device = config_.devices.at(index);
+    if (device.protocol == "node") evaluateAlarms(index, batch);
     if (writer_) rows.reserve(batch.size());
     std::unique_lock lock(mutex_);
     auto& view = views_[index];
@@ -325,4 +343,87 @@ void MonitorService::publish(int index, QVector<Reading> batch) {
     lock.unlock();
     if (writer_) writer_->enqueue(std::move(rows));
     if (recovered) enqueueLog(QString("[%1] 在线").arg(id));
+}
+
+void MonitorService::evaluateAlarms(int index, const QVector<Reading>& batch) {
+    // Use only this response. Missing fields must never inherit the last GPU value.
+    const auto& id = config_.devices.at(index).device_id;
+    auto& engines = engines_[index];
+    std::map<QString, industrial::alarms::GpuSample> samples;
+    for (const auto& reading : batch) {
+        if (!reading.group.startsWith("gpu")) continue;
+        auto& sample = samples[reading.group];
+        const auto key = reading.key.section('.', 1);
+        if (key == "temp") sample.temp = reading.value;
+        else if (key == "util") sample.util = reading.value;
+        else if (key == "vram_used_gb") sample.used = reading.value;
+        else if (key == "vram_total_gb") sample.total = reading.value;
+    }
+    for (const auto& [gpu, sample] : samples) {
+        engines.try_emplace(gpu, id + "." + gpu.toStdString(), [] {
+            return static_cast<std::int64_t>(QRandomGenerator::global()->generate64() >> 1) | 1;
+        });
+    }
+    const auto steady = timelineMs();
+    const auto utc = batch.front().tsMs;
+    for (auto& [gpu, engine] : engines) {
+        const auto it = samples.find(gpu);
+        applyChanges(it == samples.end() ? engine.disconnect(utc) : engine.update(it->second, steady, utc));
+    }
+}
+
+// Caller holds alarmMutex_ so acknowledgements and acquisition updates reach storage in order.
+void MonitorService::persistAlarm(const industrial::alarms::AlarmEvent& event) {
+    if (!writer_) return;
+    const auto metric = metricInfo(QString::fromStdString(event.point_id).section('.', -1));
+    const auto device = event.point_id.substr(0, event.point_id.rfind(".gpu"));
+    if (!alarmStore_.enqueue(event, device, metric.label.toStdString(), metric.unit.toStdString()))
+        alarmRejected_ = true;
+}
+
+void MonitorService::applyChanges(std::vector<industrial::alarms::AlarmEvent> events) {
+    if (events.empty()) return;
+    std::unique_lock lock(alarmMutex_);
+    for (auto& event : events) {
+        const auto it = std::find_if(alarms_.begin(), alarms_.end(), [&](const auto& view) {
+            return view.event.event_id == event.event_id;
+        });
+        if (it != alarms_.end()) event.ack_ms = it->event.ack_ms;
+        persistAlarm(event);
+        const bool live = !event.end_ms;
+        if (it == alarms_.end()) alarms_.insert(alarms_.begin(), {std::move(event), live});
+        else *it = {std::move(event), live};
+    }
+    // Keep all live events even when the history window is full.
+    if (alarms_.size() > alarmLimit) {
+        auto tail = alarms_.begin() + alarmLimit;
+        alarms_.erase(std::remove_if(tail, alarms_.end(), [](const auto& v) { return !v.live; }), alarms_.end());
+    }
+    lock.unlock();
+    emit alarmsChanged();
+}
+
+std::vector<AlarmView> MonitorService::alarmSnapshot() const {
+    std::lock_guard lock(alarmMutex_);
+    return alarms_;
+}
+
+bool MonitorService::acknowledgeAlarm(std::int64_t eventId) {
+    std::unique_lock lock(alarmMutex_);
+    for (auto& view : alarms_) {
+        if (view.event.event_id != eventId || view.event.ack_ms) continue;
+        view.event.ack_ms = QDateTime::currentMSecsSinceEpoch();
+        persistAlarm(view.event);
+        lock.unlock();
+        emit alarmsChanged();
+        return true;
+    }
+    return false;
+}
+
+QString MonitorService::alarmError() const {
+    std::lock_guard lock(alarmMutex_);
+    const auto error = alarmStore_.error();
+    if (!error.empty()) return QString::fromStdString(error);
+    return alarmRejected_ ? QStringLiteral("告警写入队列拒收") : QString{};
 }

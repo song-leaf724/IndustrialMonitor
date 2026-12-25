@@ -1,4 +1,4 @@
-find_package(Qt6 REQUIRED COMPONENTS Core Network SerialBus Sql Test)
+find_package(Qt6 REQUIRED COMPONENTS Concurrent Core Network SerialBus Sql Test)
 
 add_executable(core_tests
     core_tests.cpp
@@ -49,7 +49,16 @@ target_compile_definitions(monitor_tests PRIVATE MIXED_CONFIG_PATH="${CMAKE_SOUR
 add_test(NAME monitor_tests COMMAND monitor_tests)
 set_tests_properties(monitor_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-foreach(test_name IN ITEMS sqlite_store_tests storage_writer_tests)
+add_executable(alarm_engine_tests alarm_engine_tests.cpp)
+target_link_libraries(alarm_engine_tests PRIVATE industrial_alarms Qt6::Test industrial_options)
+add_test(NAME alarm_engine_tests COMMAND alarm_engine_tests)
+
+add_executable(history_tests history_tests.cpp)
+target_link_libraries(history_tests PRIVATE monitor_runtime Qt6::Concurrent Qt6::Sql Qt6::Test industrial_options)
+add_test(NAME history_tests COMMAND history_tests)
+set_tests_properties(history_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+foreach(test_name IN ITEMS sqlite_store_tests storage_writer_tests alarm_store_tests)
     add_executable(${test_name} ${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE industrial_storage Qt6::Sql Qt6::Test industrial_options)
     add_test(NAME ${test_name} COMMAND ${test_name})

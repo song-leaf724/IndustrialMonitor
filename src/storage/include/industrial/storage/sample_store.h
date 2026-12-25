@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <stop_token>
 
 namespace industrial::storage {
 
@@ -23,6 +24,7 @@ struct RangeQuery {
     std::int64_t start_ms = std::numeric_limits<std::int64_t>::min();
     std::int64_t end_ms = std::numeric_limits<std::int64_t>::max();
     std::size_t limit = 0; // keep newest N if set, return in ascending order
+    std::string device_id{}; // empty selects all devices
 };
 
 class SampleStore {
@@ -37,5 +39,10 @@ public:
 };
 
 std::unique_ptr<SampleStore> makeSqliteStore();
+
+// Export all matching rows in ascending order through a separate read-only connection.
+// The destination is replaced only after a successful export.
+Result<std::size_t> exportSqliteCsv(const std::string& dbPath, RangeQuery range,
+                                    const std::string& csvPath, std::stop_token stop = {});
 
 } // namespace industrial::storage

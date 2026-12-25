@@ -8,9 +8,9 @@
 #include <limits>
 #include <utility>
 
-TrendChart::TrendChart(QWidget* parent) : QWidget(parent) {
+TrendChart::TrendChart(QWidget* parent, bool alarmMode) : QWidget(parent), alarmMode_(alarmMode) {
     setObjectName(QStringLiteral("trendChart"));
-    setAccessibleName(QStringLiteral("最近 60 秒实时趋势"));
+    setAccessibleName(alarmMode ? QStringLiteral("告警触发前后各 30 秒") : QStringLiteral("最近 60 秒实时趋势"));
     setMinimumSize(310, 205);
 }
 
@@ -123,12 +123,13 @@ void TrendChart::paintEvent(QPaintEvent*) {
     for (int tick = 0; tick <= horizontalDivisions; ++tick) {
         const auto fraction = static_cast<double>(tick) / horizontalDivisions;
         const auto x = plot.left() + plot.width() * fraction;
-        painter.setPen(gridPen);
+        const bool trigger = alarmMode_ && tick == horizontalDivisions / 2;
+        painter.setPen(trigger ? QPen(QColor("#be123c"), 1, Qt::DashLine) : gridPen);
         painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
         painter.setPen(ink);
-        const QString label = tick == horizontalDivisions
-            ? QStringLiteral("0 秒")
-            : QStringLiteral("−%1 秒").arg(60 - tick * 60 / horizontalDivisions);
+        const int seconds = tick * 60 / horizontalDivisions - (alarmMode_ ? 30 : 60);
+        const auto label = trigger ? QStringLiteral("触发") :
+            QStringLiteral("%1%2 秒").arg(seconds > 0 ? "+" : "").arg(seconds);
         painter.drawText(QRectF(x - 24, plot.bottom() + 4, 48, 22), Qt::AlignCenter, label);
     }
     for (int tick = 0; tick <= verticalDivisions; ++tick) {
@@ -147,7 +148,8 @@ void TrendChart::paintEvent(QPaintEvent*) {
     }
     if (!hasData) {
         painter.setPen(ink);
-        painter.drawText(plot, Qt::AlignCenter, QStringLiteral("最近 60 秒无有效样本"));
+        painter.drawText(plot, Qt::AlignCenter, alarmMode_ ? QStringLiteral("此时段无有效样本") :
+                                                           QStringLiteral("最近 60 秒无有效样本"));
         return;
     }
 

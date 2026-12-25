@@ -1,6 +1,8 @@
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
 add_library(monitor_runtime STATIC
+    alarm_dialog.cpp
+    alarm_dialog.h
     history_dialog.cpp
     history_dialog.h
     monitor_service.cpp

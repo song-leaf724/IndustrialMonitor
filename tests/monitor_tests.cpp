@@ -1,5 +1,7 @@
 #include "industrial/core/config_loader.h"
 #include "main_window.h"
+#include "alarm_dialog.h"
+#include <QLabel>
 #include "history_dialog.h"
 #include "monitor_service.h"
 #include "trend_chart.h"
@@ -53,6 +55,51 @@ private slots:
         QCOMPARE(result.value.devices[0].protocol, std::string("node"));
         QCOMPARE(result.value.devices[1].protocol, std::string("modbus"));
         QVERIFY(!loadConfigFromJson(R"({"devices":[{"protocol":"bad"}],"points":[]})").ok);
+    }
+
+    void alarmLifecycleAndReplay() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto path = temp.filePath("alarms.db");
+        TestAgent agent;
+        QVERIFY(agent.listen(QHostAddress::LocalHost));
+        agent.response = "{\"gpu0.temp\":80}\n";
+        MonitorService service(testConfig(agent.serverPort()));
+        QVERIFY(service.start(path).ok);
+        MainWindow window(&service);
+        QTRY_COMPARE_WITH_TIMEOUT(service.alarmSnapshot().size(), std::size_t{1}, 6500);
+        auto* button = window.findChild<QPushButton*>("alarmButton");
+        QVERIFY(button);
+        button->click();
+        auto* dialog = window.findChild<AlarmDialog*>();
+        QVERIFY(dialog);
+        auto* ack = dialog->findChild<QPushButton*>("alarmAckButton");
+        auto* status = dialog->findChild<QLabel*>("alarmStatus");
+        QVERIFY(ack && ack->isEnabled() && status);
+        QTRY_VERIFY(status->text().contains("agent.gpu0.temp") && !status->text().contains("已提交 0 点"));
+        ack->click();
+        const auto acknowledged = service.alarmSnapshot().front();
+        QVERIFY(acknowledged.live && acknowledged.event.ack_ms && !acknowledged.event.end_ms);
+        QVERIFY(!service.acknowledgeAlarm(acknowledged.event.event_id));
+        agent.response = "{\"gpu0.temp\":89}\n";
+        QTRY_COMPARE(service.alarmSnapshot().front().event.peak, 89.0);
+        QVERIFY(agent.peer);
+        agent.peer->abort();
+        QTRY_VERIFY(!service.alarmSnapshot().front().live);
+        dialog->close();
+        service.stop();
+        QVERIFY2(service.alarmError().isEmpty(), qPrintable(service.alarmError()));
+        agent.response = "{\"gpu0.temp\":64}\n";
+        MonitorService next(testConfig(agent.serverPort()));
+        QVERIFY(next.start(path).ok);
+        const auto restored = next.alarmSnapshot();
+        QCOMPARE(restored.size(), std::size_t{1});
+        const auto& event = restored.front().event;
+        QVERIFY(!restored.front().live && event.end_ms);
+        QVERIFY(event.ack_ms == acknowledged.event.ack_ms);
+        QCOMPARE(event.event_id, acknowledged.event.event_id);
+        QCOMPARE(event.reason, std::string("数据中断"));
+        QCOMPARE(event.peak, 89.0);
     }
 
     void persistenceAcrossRuns() {

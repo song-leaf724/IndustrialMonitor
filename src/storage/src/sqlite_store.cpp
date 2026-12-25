@@ -1,5 +1,9 @@
 #include "industrial/storage/sample_store.h"
 
+#include <QByteArray>
+#include <QDir>
+#include <QFileInfo>
+#include <QSaveFile>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -35,6 +39,7 @@ constexpr const char* schema[] = {
     "event_id INTEGER PRIMARY KEY, point_id TEXT NOT NULL REFERENCES points(point_id),"
     "rule_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER,"
     "peak REAL NOT NULL, ack_ms INTEGER, reason TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS alarms_time ON alarms(start_ms, event_id)",
     "CREATE TABLE IF NOT EXISTS connection_events ("
     "event_id INTEGER PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(device_id),"
     "ts_ms INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL)",
@@ -53,6 +58,9 @@ public:
     Result<bool> flush() override;
     Result<std::vector<StoredSample>> queryRange(const RangeQuery& query) override;
     void close() override;
+
+    template <typename Visitor>
+    Result<bool> visitRange(const RangeQuery& range, Visitor&& visit);
 
 private:
     Result<bool> initializeWriter();
@@ -249,13 +257,13 @@ Result<bool> SqliteStore::flush() {
     return Result<bool>::success(true);
 }
 
-Result<std::vector<StoredSample>> SqliteStore::queryRange(const RangeQuery& range) {
-    using QueryResult = Result<std::vector<StoredSample>>;
+template <typename Visitor>
+Result<bool> SqliteStore::visitRange(const RangeQuery& range, Visitor&& visit) {
     if (!db_.isOpen()) {
-        return QueryResult::failure("SQLite store is closed");
+        return Result<bool>::failure("SQLite store is closed");
     }
     if (range.start_ms >= range.end_ms) {
-        return QueryResult::success({});
+        return Result<bool>::success(true);
     }
 
     QString sql = QStringLiteral(
@@ -264,6 +272,9 @@ Result<std::vector<StoredSample>> SqliteStore::queryRange(const RangeQuery& rang
         "WHERE s.ts_ms >= ? AND s.ts_ms < ?");
     if (!range.point_id.empty()) {
         sql += QStringLiteral(" AND s.point_id = ?");
+    }
+    if (!range.device_id.empty()) {
+        sql += QStringLiteral(" AND p.device_id = ?");
     }
     if (range.limit == 0) {
         sql += QStringLiteral(" ORDER BY s.ts_ms, s.run_id, (s.seq < 0), s.seq");
@@ -274,24 +285,26 @@ Result<std::vector<StoredSample>> SqliteStore::queryRange(const RangeQuery& rang
     QSqlQuery query(db_);
     query.setForwardOnly(true);
     if (!query.prepare(sql)) {
-        return QueryResult::failure(sqlError("Prepare range query", query.lastError()));
+        return Result<bool>::failure(sqlError("Prepare range query", query.lastError()));
     }
     query.addBindValue(static_cast<qlonglong>(range.start_ms));
     query.addBindValue(static_cast<qlonglong>(range.end_ms));
     if (!range.point_id.empty()) {
         query.addBindValue(QString::fromStdString(range.point_id));
     }
+    if (!range.device_id.empty()) {
+        query.addBindValue(QString::fromStdString(range.device_id));
+    }
     if (range.limit != 0) {
         const auto limit = std::min<std::uint64_t>(range.limit, std::numeric_limits<qlonglong>::max());
         query.addBindValue(static_cast<qlonglong>(limit));
     }
     if (!query.exec()) {
-        return QueryResult::failure(sqlError("Query samples", query.lastError()));
+        return Result<bool>::failure(sqlError("Query samples", query.lastError()));
     }
 
-    std::vector<StoredSample> rows;
     while (query.next()) {
-        rows.push_back(StoredSample{
+        if (!visit(StoredSample{
             .run_id = query.value(0).toString().toStdString(),
             .device_id = query.value(1).toString().toStdString(),
             .sample = {
@@ -303,10 +316,25 @@ Result<std::vector<StoredSample>> SqliteStore::queryRange(const RangeQuery& rang
             },
             .label = query.value(7).toString().toStdString(),
             .unit = query.value(8).toString().toStdString(),
-        });
+        })) {
+            return Result<bool>::success(false);
+        }
     }
     if (query.lastError().isValid()) {
-        return QueryResult::failure(sqlError("Read samples", query.lastError()));
+        return Result<bool>::failure(sqlError("Read samples", query.lastError()));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<std::vector<StoredSample>> SqliteStore::queryRange(const RangeQuery& range) {
+    using QueryResult = Result<std::vector<StoredSample>>;
+    std::vector<StoredSample> rows;
+    const auto result = visitRange(range, [&rows](StoredSample row) {
+        rows.push_back(std::move(row));
+        return true;
+    });
+    if (!result.ok) {
+        return QueryResult::failure(result.error);
     }
     if (range.limit != 0) {
         std::reverse(rows.begin(), rows.end());
@@ -324,10 +352,98 @@ void SqliteStore::close() {
     connectionName_.clear();
 }
 
+QByteArray csvField(const std::string& field) {
+    QByteArray bytes = QByteArray::fromStdString(field);
+    if (bytes.contains(',') || bytes.contains('"') || bytes.contains('\r') || bytes.contains('\n')) {
+        bytes.replace("\"", "\"\"");
+        bytes.prepend('"');
+        bytes.append('"');
+    }
+    return bytes;
+}
+
+QByteArray csvRow(const StoredSample& row) {
+    const auto& sample = row.sample;
+    return QByteArray::number(static_cast<qlonglong>(sample.ts_ms)) + ','
+        + csvField(row.device_id) + ',' + csvField(sample.point_id) + ',' + csvField(row.label) + ','
+        + QByteArray::number(sample.value, 'g', std::numeric_limits<double>::max_digits10) + ','
+        + csvField(row.unit) + ',' + QByteArray::number(static_cast<int>(sample.quality)) + ','
+        + csvField(row.run_id) + ',' + QByteArray::number(static_cast<qulonglong>(sample.seq)) + "\r\n";
+}
+
 } // namespace
 
 std::unique_ptr<SampleStore> makeSqliteStore() {
     return std::make_unique<SqliteStore>();
+}
+
+Result<std::size_t> exportSqliteCsv(const std::string& dbPath, RangeQuery range,
+                                    const std::string& csvPath, std::stop_token stop) {
+    using ExportResult = Result<std::size_t>;
+    constexpr auto canceled = "CSV export canceled";
+    if (stop.stop_requested()) {
+        return ExportResult::failure(canceled);
+    }
+
+    const auto source = QFileInfo(QString::fromStdString(dbPath)).canonicalFilePath();
+    const QFileInfo destination(QString::fromStdString(csvPath));
+    const auto canonicalDestination = destination.canonicalFilePath();
+    // QFileInfo equality may treat two absent files as equal. Resolve the parent
+    // even when the export target or a SQLite sidecar does not yet exist.
+    const auto target = canonicalDestination.isEmpty()
+        ? QDir(destination.absoluteDir().canonicalPath()).absoluteFilePath(destination.fileName())
+        : canonicalDestination;
+#ifdef Q_OS_WIN
+    constexpr auto sensitivity = Qt::CaseInsensitive;
+#else
+    constexpr auto sensitivity = Qt::CaseSensitive;
+#endif
+    if (!source.isEmpty()) {
+        for (const auto* suffix : {"", "-wal", "-shm", "-journal"}) {
+            if (target.compare(source + QString::fromLatin1(suffix), sensitivity) == 0) {
+                return ExportResult::failure("CSV destination is a SQLite database file");
+            }
+        }
+    }
+
+    SqliteStore store;
+    const auto opened = store.open(dbPath, true);
+    if (!opened.ok) {
+        return ExportResult::failure(opened.error);
+    }
+
+    QSaveFile file(destination.absoluteFilePath());
+    if (!file.open(QIODevice::WriteOnly)) {
+        return ExportResult::failure(file.errorString().toStdString());
+    }
+    const QByteArray header = "ts_ms,device_id,point_id,label,value,unit,quality,run_id,seq\r\n";
+    if (file.write(header) != header.size()) {
+        return ExportResult::failure(file.errorString().toStdString());
+    }
+
+    range.limit = 0;
+    std::size_t count = 0;
+    const auto read = store.visitRange(range, [&file, &count, stop](const StoredSample& row) {
+        if (stop.stop_requested()) {
+            return false;
+        }
+        const auto line = csvRow(row);
+        if (file.write(line) != line.size()) {
+            return false;
+        }
+        ++count;
+        return true;
+    });
+    if (stop.stop_requested()) {
+        return ExportResult::failure(canceled);
+    }
+    if (!read.ok) {
+        return ExportResult::failure(read.error);
+    }
+    if (!read.value || !file.commit()) {
+        return ExportResult::failure(file.errorString().toStdString());
+    }
+    return ExportResult::success(count);
 }
 
 } // namespace industrial::storage
