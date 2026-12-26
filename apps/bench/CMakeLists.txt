@@ -13,3 +13,6 @@ target_compile_definitions(bench PRIVATE
 if(WIN32)
     target_link_libraries(bench PRIVATE psapi)
 endif()
+
+add_executable(chunk_check chunk_check.cpp)
+target_link_libraries(chunk_check PRIVATE bench_runtime industrial_options Qt6::Core)

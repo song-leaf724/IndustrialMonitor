@@ -6,6 +6,8 @@
 
 **W7 · 存储基准** 新增独立命令行工具 [bench](apps/bench)，可复现 SQLite WAL 百万点写入、重开校验与范围查询。[实测数据与复现步骤](docs/w7/README.md)
 
+**W8 · 二进制分块存储** 已实现按测点分块、批次提交、CRC32 校验和顺序读回。Windows 与 WSL2 可互读同一份百万点文件。[文件格式和验证步骤](docs/w8_chunk_format.md)
+
 ![Windows 监控端显示 WSL2 中 RTX 4050 的功耗、温度、利用率和显存](docs/w4_dashboard.png)
 
 截图来自 Windows Qt 客户端与 WSL2 的跨系统联调。GPU 0 为本机 RTX 4050，测试时另加 3 张模拟卡和 1 个 Modbus 回环设备。[W3～W4 验收记录](docs/w3_w4_verification.md) · [W2 通信日志](docs/w2_modbus_log.md) · [完整开发计划](工业设备监控系统_12周开发计划.md)
@@ -139,6 +141,18 @@ build-win-debug\apps\monitor\monitor.exe --source mock --db build-win-debug\demo
 
 每轮执行两类查询各 100 次，时间窗均为 60 秒。批次提交耗时不含网络和排队。两端工具链、SQLite 版本及文件系统均有差异，数据供同平台后续存储引擎对照使用。[复现命令、环境与原始 CSV](docs/w7/README.md)
 
+## W8 · 二进制分块存储
+
+[ChunkStore](src/storage/src/chunk_store.cpp) 与 SQLite 实现共用 `SampleStore` 接口。每批按测点分组，每条样本固定 29 字节。块和批次分别做 CRC32 校验。只读打开时会忽略未写完的尾批，写入端会拒绝在残缺文件后继续追加。
+
+Windows 和 WSL2 分别使用 256、1024 点的块上限写入 100 万点。关闭重开后逐字段核对通过，两个平台在相同配置下生成的文件逐字节一致。构建 Release 版的 `chunk_check` 后可快速复验。
+
+```bash
+./build-linux-release/apps/bench/chunk_check --block 256 --samples 65537
+```
+
+监控端仍使用 SQLite。当前分块查询会顺序扫描文件，提交时刷新文件缓冲，未验证掉电持久性。块索引、异常尾部恢复和监控端存储切换安排在 W9。[双端命令与格式规范](docs/w8_chunk_format.md)
+
 ## 代码与数据流
 
 ```mermaid
@@ -168,7 +182,8 @@ flowchart LR
 | W5 | SQLite WAL、背压、停机排空和跨运行历史查询 | ✅ |
 | W6 | GPU 告警、前后各 30 秒回溯、原始 CSV 导出和部署指南 | ✅ v0.3 |
 | W7 | Windows 与 WSL2 ext4 的百万点 SQLite WAL 基准 | ✅ |
-| W8～W9 | 二进制分块、时间索引和崩溃恢复 | 计划中 |
+| W8 | 二进制分块、CRC32、批次提交和跨平台往返验证 | ✅ |
+| W9 | 时间索引、崩溃恢复和存储切换 | 计划中 |
 | W10 | 性能对照、稳态测试和发布打包 | 计划中 |
 
 实验室 A100 是后续部署目标，当前硬件验证使用 RTX 4050。详细任务、存储格式设计和性能验收指标见[开发计划](工业设备监控系统_12周开发计划.md)。
