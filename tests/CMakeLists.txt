@@ -43,6 +43,12 @@ add_executable(telemetry_tests telemetry_tests.cpp)
 target_link_libraries(telemetry_tests PRIVATE industrial_acquisition Qt6::Test industrial_options)
 add_test(NAME telemetry_tests COMMAND telemetry_tests)
 
+add_executable(bench_tests bench_tests.cpp)
+target_link_libraries(bench_tests PRIVATE bench_runtime Qt6::Test industrial_options)
+add_test(NAME bench_tests COMMAND bench_tests)
+add_test(NAME bench_invalid COMMAND bench --batch 0 --output invalid)
+set_tests_properties(bench_invalid PROPERTIES WILL_FAIL TRUE)
+
 add_executable(monitor_tests monitor_tests.cpp)
 target_link_libraries(monitor_tests PRIVATE monitor_runtime Qt6::Test industrial_options)
 target_compile_definitions(monitor_tests PRIVATE MIXED_CONFIG_PATH="${CMAKE_SOURCE_DIR}/configs/demo_mixed.json")

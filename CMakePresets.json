@@ -51,6 +51,15 @@
       }
     },
     {
+      "name": "linux-gcc-release",
+      "displayName": "Linux WSL GCC Release (Qt 6)",
+      "inherits": "linux-gcc-debug",
+      "binaryDir": "${sourceDir}/build-linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
       "name": "linux-gcc-tsan",
       "displayName": "Linux WSL GCC Debug + TSan (Qt 6)",
       "inherits": "linux-gcc-debug",
@@ -90,6 +99,10 @@
       "configurePreset": "linux-gcc-debug"
     },
     {
+      "name": "linux-gcc-release",
+      "configurePreset": "linux-gcc-release"
+    },
+    {
       "name": "linux-gcc-tsan",
       "configurePreset": "linux-gcc-tsan"
     },
@@ -109,6 +122,13 @@
     {
       "name": "win-msvc-release",
       "configurePreset": "win-msvc-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-gcc-release",
+      "configurePreset": "linux-gcc-release",
       "output": {
         "outputOnFailure": true
       }
