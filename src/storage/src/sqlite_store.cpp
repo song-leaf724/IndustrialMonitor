@@ -1,4 +1,4 @@
-#include "industrial/storage/sample_store.h"
+#include "industrial/storage/storage_config.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -379,37 +379,43 @@ std::unique_ptr<SampleStore> makeSqliteStore() {
 
 Result<std::size_t> exportSqliteCsv(const std::string& dbPath, RangeQuery range,
                                     const std::string& csvPath, std::stop_token stop) {
+    return exportHistoryCsv({dbPath}, std::move(range), csvPath, stop);
+}
+
+Result<std::size_t> exportHistoryCsv(const StorageConfig& config, RangeQuery range,
+                                     const std::string& csvPath, std::stop_token stop) {
     using ExportResult = Result<std::size_t>;
     constexpr auto canceled = "CSV export canceled";
     if (stop.stop_requested()) {
         return ExportResult::failure(canceled);
     }
 
-    const auto source = QFileInfo(QString::fromStdString(dbPath)).canonicalFilePath();
     const QFileInfo destination(QString::fromStdString(csvPath));
-    const auto canonicalDestination = destination.canonicalFilePath();
     // QFileInfo equality may treat two absent files as equal. Resolve the parent
     // even when the export target or a SQLite sidecar does not yet exist.
-    const auto target = canonicalDestination.isEmpty()
-        ? QDir(destination.absoluteDir().canonicalPath()).absoluteFilePath(destination.fileName())
-        : canonicalDestination;
+    const auto resolve = [](const QFileInfo& file) {
+        const auto canonical = file.canonicalFilePath();
+        return canonical.isEmpty()
+            ? QDir(file.absoluteDir().canonicalPath()).absoluteFilePath(file.fileName()) : canonical;
+    };
+    const auto target = resolve(destination);
 #ifdef Q_OS_WIN
     constexpr auto sensitivity = Qt::CaseInsensitive;
 #else
     constexpr auto sensitivity = Qt::CaseSensitive;
 #endif
-    if (!source.isEmpty()) {
-        for (const auto* suffix : {"", "-wal", "-shm", "-journal"}) {
-            if (target.compare(source + QString::fromLatin1(suffix), sensitivity) == 0) {
-                return ExportResult::failure("CSV destination is a SQLite database file");
-            }
+    const auto database = QString::fromStdString(config.database);
+    const auto canonicalDb = resolve(QFileInfo(database));
+    for (const auto* suffix : {"", "-wal", "-shm", "-journal", ".imc", ".imc.lock"}) {
+        const auto name = database + QString::fromLatin1(suffix);
+        if (target.compare(resolve(QFileInfo(name)), sensitivity) == 0 ||
+            target.compare(canonicalDb + QString::fromLatin1(suffix), sensitivity) == 0) {
+            return ExportResult::failure("CSV destination is a storage file");
         }
     }
-
-    SqliteStore store;
-    const auto opened = store.open(dbPath, true);
-    if (!opened.ok) {
-        return ExportResult::failure(opened.error);
+    const auto chunkPath = resolve(QFileInfo(database + ".imc"));
+    if (target.compare(chunkPath + ".lock", sensitivity) == 0) {
+        return ExportResult::failure("CSV destination is a chunk writer lock");
     }
 
     QSaveFile file(destination.absoluteFilePath());
@@ -423,7 +429,7 @@ Result<std::size_t> exportSqliteCsv(const std::string& dbPath, RangeQuery range,
 
     range.limit = 0;
     std::size_t count = 0;
-    const auto read = store.visitRange(range, [&file, &count, stop](const StoredSample& row) {
+    const auto visit = [&file, &count, stop](const StoredSample& row) {
         if (stop.stop_requested()) {
             return false;
         }
@@ -433,7 +439,16 @@ Result<std::size_t> exportSqliteCsv(const std::string& dbPath, RangeQuery range,
         }
         ++count;
         return true;
-    });
+    };
+    Result<bool> read;
+    if (config.backend == Backend::Chunk) {
+        read = visitChunkRange(config.samplePath(), config.snapshots, range, visit, stop);
+    } else {
+        SqliteStore store;
+        const auto opened = store.open(config.database, true);
+        if (!opened.ok) return ExportResult::failure(opened.error);
+        read = store.visitRange(range, visit);
+    }
     if (stop.stop_requested()) {
         return ExportResult::failure(canceled);
     }

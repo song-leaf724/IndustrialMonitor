@@ -70,10 +70,11 @@ int number(const QCommandLineParser& parser, const QString& key, int low, int hi
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     QCommandLineParser parser;
-    parser.setApplicationDescription("SQLite WAL benchmark with deterministic range-query verification");
+    parser.setApplicationDescription("Sample storage benchmark with deterministic range-query verification");
     parser.addHelpOption();
     parser.addOptions({
         {"output", "New results directory on the volume under test (required).", "dir"},
+        {"storage", "Sample storage backend: sqlite|chunk.", "backend", "sqlite"},
         {"samples", "Samples per measured round.", "count", "1000000"},
         {"batch", "Samples per transaction.", "count", "500"},
         {"rounds", "Measured rounds after warmup.", "count", "3"},
@@ -86,6 +87,10 @@ int main(int argc, char** argv) {
         const int rounds = number(parser, "rounds", 1, 100);
         const int reps = number(parser, "queries", 1, 10000);
         const auto path = parser.value("output");
+        using industrial::storage::Backend;
+        const auto mode = parser.value("storage");
+        if (mode != "sqlite" && mode != "chunk") throw std::runtime_error("Use --storage sqlite or chunk");
+        const auto backend = mode == "chunk" ? Backend::Chunk : Backend::Sqlite;
         if (path.isEmpty() || !parser.positionalArguments().isEmpty())
             throw std::runtime_error("Specify --output DIR (see --help)");
         const QDir dir(path);
@@ -99,8 +104,12 @@ int main(int argc, char** argv) {
             << "\nos=" << QSysInfo::prettyProductName() << "\nkernel=" << QSysInfo::kernelVersion()
             << "\narch=" << QSysInfo::currentCpuArchitecture() << "\nlogical_cpus=" << std::thread::hardware_concurrency()
             << "\nfilesystem=" << QStorageInfo(dir).fileSystemType() << "\nbuild=" << BENCH_CONFIG
-            << "\ncompiler=" << BENCH_COMPILER << "\nqt=" << qVersion() << "\nsqlite=" << sqliteVersion()
-            << "\njournal=WAL\nsynchronous=FULL\nseed=" << seed << "\nsamples=" << n
+            << "\ncompiler=" << BENCH_COMPILER << "\nqt=" << qVersion() << "\nstorage=" << mode;
+        if (backend == Backend::Sqlite)
+            env << "\nsqlite=" << sqliteVersion() << "\njournal=WAL\nsynchronous=FULL";
+        else
+            env << "\nformat=IMC1\nblock_size=256\nsynchronous=QFile::flush";
+        env << "\nseed=" << seed << "\nsamples=" << n
             << "\nbatch=" << batch << "\nwarmup_samples=" << warmup << "\nrounds=" << rounds
             << "\nqueries_per_kind=" << reps << '\n';
         save(dir, "environment.txt", info);
@@ -110,7 +119,7 @@ int main(int argc, char** argv) {
             QTemporaryDir tmp(dir.filePath("trial-XXXXXX"));
             if (!tmp.isValid()) throw std::runtime_error("Cannot create trial directory");
             return run(tmp.filePath("samples.db").toStdString(),
-                       std::span(rows).first(count), batch, repeats);
+                       std::span(rows).first(count), batch, repeats, backend);
         };
         std::cout << "Warmup: " << warmup << " samples" << std::endl;
         execute(warmup, std::min(reps, 5));

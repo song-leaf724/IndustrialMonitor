@@ -3,6 +3,7 @@
 #include "industrial/core/types.h"
 #include "industrial/alarms/alarm_engine.h"
 #include "industrial/storage/alarm_store.h"
+#include "industrial/storage/storage_config.h"
 #include "industrial/storage/storage_writer.h"
 
 #include <QMap>
@@ -47,9 +48,12 @@ class MonitorService final : public QObject {
 public:
     explicit MonitorService(industrial::core::SystemConfig config, QObject* parent = nullptr);
     ~MonitorService() override;
-    industrial::core::Result<bool> start(const QString& databasePath = {});
+    industrial::core::Result<bool> start(const QString& databasePath = {},
+        industrial::storage::Backend backend = industrial::storage::Backend::Sqlite);
     void stop();
-    QString databasePath() const { return databasePath_; }
+    QString databasePath() const { return QString::fromStdString(storageConfig_.database); }
+    industrial::storage::StorageConfig storageConfig() const { return storageConfig_; }
+    QString sampleStorageLabel() const;
     industrial::storage::WriterStats storageStats() const;
     std::vector<AlarmView> alarmSnapshot() const;
     bool acknowledgeAlarm(std::int64_t eventId);
@@ -85,7 +89,7 @@ private:
     QVector<NodeView> views_;
     QVector<QMap<QString, QVector<TrendPoint>>> history_;
     quint64 nextSeq_ = 0;
-    QString databasePath_;
+    industrial::storage::StorageConfig storageConfig_;
     std::string runId_;
     std::unique_ptr<industrial::storage::StorageWriter> writer_;
     std::map<int, std::map<QString, industrial::alarms::AlarmEngine>> engines_; // acquisition only

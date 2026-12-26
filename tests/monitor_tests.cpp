@@ -57,7 +57,16 @@ private slots:
         QVERIFY(!loadConfigFromJson(R"({"devices":[{"protocol":"bad"}],"points":[]})").ok);
     }
 
+    void alarmLifecycleAndReplay_data() {
+        QTest::addColumn<bool>("chunk");
+        QTest::newRow("sqlite") << false;
+        QTest::newRow("chunk") << true;
+    }
+
     void alarmLifecycleAndReplay() {
+        QFETCH(bool, chunk);
+        using industrial::storage::Backend;
+        const auto backend = chunk ? Backend::Chunk : Backend::Sqlite;
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
         const auto path = temp.filePath("alarms.db");
@@ -65,7 +74,7 @@ private slots:
         QVERIFY(agent.listen(QHostAddress::LocalHost));
         agent.response = "{\"gpu0.temp\":80}\n";
         MonitorService service(testConfig(agent.serverPort()));
-        QVERIFY(service.start(path).ok);
+        QVERIFY(service.start(path, backend).ok);
         MainWindow window(&service);
         QTRY_COMPARE_WITH_TIMEOUT(service.alarmSnapshot().size(), std::size_t{1}, 6500);
         auto* button = window.findChild<QPushButton*>("alarmButton");
@@ -91,7 +100,7 @@ private slots:
         QVERIFY2(service.alarmError().isEmpty(), qPrintable(service.alarmError()));
         agent.response = "{\"gpu0.temp\":64}\n";
         MonitorService next(testConfig(agent.serverPort()));
-        QVERIFY(next.start(path).ok);
+        QVERIFY(next.start(path, backend).ok);
         const auto restored = next.alarmSnapshot();
         QCOMPARE(restored.size(), std::size_t{1});
         const auto& event = restored.front().event;
@@ -102,7 +111,12 @@ private slots:
         QCOMPARE(event.peak, 89.0);
     }
 
+    void persistenceAcrossRuns_data() { alarmLifecycleAndReplay_data(); }
+
     void persistenceAcrossRuns() {
+        QFETCH(bool, chunk);
+        using industrial::storage::Backend;
+        const auto backend = chunk ? Backend::Chunk : Backend::Sqlite;
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
         const auto path = temp.filePath("history.db");
@@ -111,7 +125,7 @@ private slots:
         std::size_t total = 0;
         for (int run = 0; run < 2; ++run) {
             MonitorService service(testConfig(agent.serverPort()));
-            const auto opened = service.start(path);
+            const auto opened = service.start(path, backend);
             QVERIFY2(opened.ok, opened.error.c_str());
             QTRY_VERIFY(service.snapshot()[0].samples >= 2 && service.snapshot()[1].samples > 0);
             if (run == 0) {
@@ -146,8 +160,15 @@ private slots:
             QCOMPARE(stats.queued + stats.inflight + stats.failed + stats.rejected + stats.duplicates, 0u);
             total += stats.committed;
         }
-        auto reader = industrial::storage::makeSqliteStore();
-        QVERIFY(reader->open(path.toStdString(), true).ok);
+        const industrial::storage::StorageConfig config{path.toStdString(), backend};
+        if (chunk) {
+            auto sqlite = industrial::storage::makeSqliteStore();
+            QVERIFY(sqlite->open(config.database, true).ok);
+            const auto samples = sqlite->queryRange({});
+            QVERIFY(samples.ok && samples.value.empty());
+        }
+        auto reader = industrial::storage::makeStore(config);
+        QVERIFY(reader->open(config.samplePath(), true).ok);
         auto history = reader->queryRange({});
         QVERIFY(history.ok);
         QCOMPARE(history.value.size(), total);

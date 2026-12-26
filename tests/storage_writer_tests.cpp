@@ -66,7 +66,10 @@ public:
 
     bool waitForAppend() {
         std::unique_lock lock(mutex_);
-        return changed_.wait_for(lock, 3s, [this] { return !batches.empty(); });
+        // This deadline only bounds a stalled test. GCC 11 TSan intercepts
+        // pthread_cond_timedwait but misses the unlock in pthread_cond_clockwait.
+        return changed_.wait_until(lock, std::chrono::system_clock::now() + 3s,
+                                   [this] { return !batches.empty(); });
     }
 
     void releaseWrites() {
@@ -155,6 +158,9 @@ private slots:
         QVERIFY(writer.start("unused").ok);
         const auto submitted = Clock::now();
         QVERIFY(writer.enqueue(samples(3)));
+        // Observe the timeout via the store before checking the commit counter.
+        // No polling of writer state while the worker is in its timed wait.
+        QVERIFY(fake.waitForAppend());
         QTRY_COMPARE_WITH_TIMEOUT(writer.stats().committed, std::size_t{3}, 3000);
         writer.stop();
         QCOMPARE(fake.batches.size(), std::size_t{1});

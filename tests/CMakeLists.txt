@@ -59,6 +59,15 @@ target_link_libraries(chunk_codec_tests PRIVATE industrial_storage Qt6::Test ind
 add_test(NAME chunk_codec_tests COMMAND chunk_codec_tests)
 add_test(NAME chunk_roundtrip COMMAND chunk_check --samples 65537 --block 1024)
 
+add_executable(storage_tests storage_tests.cpp)
+target_link_libraries(storage_tests PRIVATE bench_runtime Qt6::Test industrial_options)
+add_test(NAME storage_tests COMMAND storage_tests)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME chunk_crash_check COMMAND chunk_crash_check)
+    set_tests_properties(chunk_crash_check PROPERTIES TIMEOUT 45)
+endif()
+
 add_executable(monitor_tests monitor_tests.cpp)
 target_link_libraries(monitor_tests PRIVATE monitor_runtime Qt6::Test industrial_options)
 target_compile_definitions(monitor_tests PRIVATE MIXED_CONFIG_PATH="${CMAKE_SOURCE_DIR}/configs/demo_mixed.json")

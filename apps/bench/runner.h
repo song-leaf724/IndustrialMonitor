@@ -1,6 +1,6 @@
 #pragma once
 
-#include "industrial/storage/sample_store.h"
+#include "industrial/storage/storage_config.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +23,8 @@ struct RunResult {
 };
 
 RunResult run(const std::string& path, std::span<const storage::StoredSample> rows,
-              std::size_t batchSize, std::size_t repetitions);
+              std::size_t batchSize, std::size_t repetitions,
+              storage::Backend backend = storage::Backend::Sqlite);
 double percentile(std::vector<double> values, double p);
 
 } // namespace industrial::bench

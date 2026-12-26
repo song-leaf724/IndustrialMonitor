@@ -165,22 +165,43 @@ MonitorService::MonitorService(SystemConfig config, QObject* parent)
     history_.resize(views_.size());
 }
 
-Result<bool> MonitorService::start(const QString& databasePath) {
+Result<bool> MonitorService::start(const QString& databasePath, industrial::storage::Backend backend) {
+    using namespace industrial::storage;
     if (started_) return Result<bool>::failure("MonitorService already started");
     if (!databasePath.isEmpty()) {
-        auto writer = std::make_unique<industrial::storage::StorageWriter>();
-        auto opened = writer->start(databasePath.toStdString());
+        StorageConfig storage{databasePath.toStdString(), backend, {}};
+        if (backend == Backend::Chunk) {
+            auto sqlite = makeSqliteStore();
+            const auto schema = sqlite->open(storage.database);
+            sqlite->close();
+            if (!schema.ok) return schema;
+            storage.snapshots = std::make_shared<ChunkSnapshots>();
+        }
+        auto writer = std::make_unique<StorageWriter>(makeStore(storage));
+        auto opened = writer->start(storage.samplePath());
         if (!opened.ok) return opened;
-        auto prior = industrial::storage::loadAlarms(databasePath.toStdString(), alarmLimit);
+        if (storage.snapshots) {
+            const auto recovered = storage.snapshots->recoveryPath();
+            if (!recovered.empty()) {
+                const auto line = QStringLiteral("未完成批次已隔离 · %1")
+                    .arg(QString::fromStdString(recovered));
+                enqueueLog(line);
+            }
+        }
+        auto prior = loadAlarms(storage.database, alarmLimit);
         if (!prior.ok) return Result<bool>::failure(prior.error);
-        auto alarmsOpened = alarmStore_.start(databasePath.toStdString());
+        auto alarmsOpened = alarmStore_.start(storage.database);
         if (!alarmsOpened.ok) return alarmsOpened;
         // An unclosed event from an earlier process has no live timer here.
         for (auto& event : prior.value) alarms_.push_back({std::move(event), false});
         writer_ = std::move(writer);
-        databasePath_ = databasePath;
+        storageConfig_ = std::move(storage);
         runId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-        enqueueLog(QStringLiteral("SQLite WAL · %1").arg(databasePath_));
+        enqueueLog(QStringLiteral("%1 · %2")
+            .arg(sampleStorageLabel(), QString::fromStdString(storageConfig_.samplePath())));
+        if (backend == Backend::Chunk) {
+            enqueueLog(QStringLiteral("SQLite 告警 · %1").arg(databasePath));
+        }
     }
     started_ = true;
     auto* worker = new QObject;
@@ -228,9 +249,14 @@ void MonitorService::stop() {
     if (!started_) return;
     thread_.quit();
     thread_.wait();
-    // No more producers. Drain the tail batch before closing the SQLite connection.
+    // No more producers. Drain queued samples before closing the writer.
     if (writer_) writer_->stop();
     alarmStore_.stop();
+}
+
+QString MonitorService::sampleStorageLabel() const {
+    return storageConfig_.backend == industrial::storage::Backend::Chunk
+        ? QStringLiteral("IMC1 分块存储") : QStringLiteral("SQLite WAL");
 }
 
 industrial::storage::WriterStats MonitorService::storageStats() const {

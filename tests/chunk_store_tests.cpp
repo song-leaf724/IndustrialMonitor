@@ -294,10 +294,22 @@ private slots:
         verifyRows(*store, committed);
         store->close();
         QCOMPARE(readFile(filePath), truncated);
+        const auto snapshots = std::make_shared<industrial::storage::ChunkSnapshots>();
+        store = makeChunkStore(256, snapshots);
         const auto writable = store->open(path);
-        QVERIFY(!writable.ok);
-        QVERIFY(!writable.error.empty());
-        QCOMPARE(readFile(filePath), truncated);
+        QVERIFY2(writable.ok, writable.error.c_str());
+        const auto tail = QString::fromStdString(snapshots->recoveryPath());
+        QVERIFY(tail.startsWith(filePath + ".tail-"));
+        QCOMPARE(readFile(tail), truncated.mid(firstEnd));
+        QCOMPARE(readFile(filePath), complete.left(firstEnd));
+        verifyRows(*store, committed);
+        const auto retry = store->appendBatch(samples);
+        QVERIFY2(retry.ok, retry.error.c_str());
+        QCOMPARE(retry.value, samples.size() - committed.size());
+        store->close();
+        QVERIFY(store->open(path, true).ok);
+        verifyRows(*store, rows);
+        QCOMPARE(readFile(tail), truncated.mid(firstEnd));
     }
 
     void rejectsCorruptHeaderAndCompleteBatch_data() {

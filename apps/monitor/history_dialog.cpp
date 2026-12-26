@@ -1,7 +1,5 @@
 #include "history_dialog.h"
 
-#include "industrial/storage/sample_store.h"
-
 #include <QAbstractItemView>
 #include <QCheckBox>
 #include <QDateTime>
@@ -20,9 +18,11 @@
 
 #include <algorithm>
 #include <exception>
+#include <utility>
 
 namespace {
 using industrial::storage::RangeQuery;
+using industrial::storage::StorageConfig;
 using industrial::storage::StoredSample;
 using ExportResult = industrial::storage::Result<std::size_t>;
 
@@ -31,13 +31,13 @@ struct HistoryResult {
     QString error;
 };
 
-HistoryResult readHistory(const QString& path, const RangeQuery& range) {
+HistoryResult readHistory(const StorageConfig& storage, const RangeQuery& range) {
     try {
-        auto store = industrial::storage::makeSqliteStore();
-        const auto opened = store->open(path.toUtf8().toStdString(), true);
+        auto store = industrial::storage::makeStore(storage);
+        const auto opened = store->open(storage.samplePath(), true);
         if (!opened.ok || !opened.value) {
             store->close();
-            return {{}, opened.error.empty() ? QStringLiteral("无法打开历史数据库")
+            return {{}, opened.error.empty() ? QStringLiteral("无法打开样本存储")
                                              : QString::fromStdString(opened.error)};
         }
         auto result = store->queryRange(range);
@@ -55,10 +55,10 @@ HistoryResult readHistory(const QString& path, const RangeQuery& range) {
     }
 }
 
-ExportResult writeCsv(const QString& dbPath, const RangeQuery& range, const QString& csvPath,
+ExportResult writeCsv(const StorageConfig& storage, const RangeQuery& range, const QString& csvPath,
                       std::stop_token stop) {
     try {
-        return industrial::storage::exportSqliteCsv(dbPath.toStdString(), range, csvPath.toStdString(), stop);
+        return industrial::storage::exportHistoryCsv(storage, range, csvPath.toStdString(), stop);
     } catch (const std::exception& error) {
         return ExportResult::failure(error.what());
     } catch (...) {
@@ -68,7 +68,10 @@ ExportResult writeCsv(const QString& dbPath, const RangeQuery& range, const QStr
 }
 
 HistoryDialog::HistoryDialog(const QString& dbPath, QWidget* parent)
-    : QDialog(parent), dbPath_(dbPath) {
+    : HistoryDialog(StorageConfig{dbPath.toStdString(), industrial::storage::Backend::Sqlite, {}}, parent) {}
+
+HistoryDialog::HistoryDialog(StorageConfig storage, QWidget* parent)
+    : QDialog(parent), storage_(std::move(storage)) {
     setWindowTitle(QStringLiteral("历史记录 · 只读"));
     resize(1050, 580);
     setStyleSheet(QStringLiteral(R"(
@@ -127,6 +130,7 @@ HistoryDialog::HistoryDialog(const QString& dbPath, QWidget* parent)
     status_->setObjectName(QStringLiteral("historyStatus"));
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
+    status_->setToolTip(QString::fromStdString(storage_.samplePath()));
     layout->addWidget(status_);
     table_ = new QTableWidget(0, 7, this);
     table_->setObjectName(QStringLiteral("historyTable"));
@@ -250,8 +254,7 @@ void HistoryDialog::query() {
         status_->setText(row == 0 ? QStringLiteral("没有匹配的历史记录")
                                 : QStringLiteral("最近 %1 条记录，按时间倒序显示").arg(row));
     });
-    const QString path = dbPath_;
-    watcher->setFuture(QtConcurrent::run([path, range] { return readHistory(path, range); }));
+    watcher->setFuture(QtConcurrent::run([storage = storage_, range] { return readHistory(storage, range); }));
 }
 
 void HistoryDialog::exportCsv() {
@@ -294,10 +297,11 @@ void HistoryDialog::exportCsv() {
             exportStatus_->setText(QStringLiteral("已导出 %1 条记录").arg(static_cast<qulonglong>(result.value)));
         }
     });
-    const auto path = dbPath_;
     const auto csv = dialog.selectedFiles().constFirst();
     const auto stop = exportStop_.get_token();
-    watcher->setFuture(QtConcurrent::run([path, range, csv, stop] { return writeCsv(path, range, csv, stop); }));
+    watcher->setFuture(QtConcurrent::run([storage = storage_, range, csv, stop] {
+        return writeCsv(storage, range, csv, stop);
+    }));
 }
 
 void HistoryDialog::cancelExport() {

@@ -45,10 +45,25 @@ int main(int argc, char* argv[]) {
     const QCommandLineOption port_opt(QStringLiteral("port"), QStringLiteral("Single server port override."), QStringLiteral("port"));
     const QCommandLineOption log_stdout_opt(QStringLiteral("log-stdout"), QStringLiteral("Print communication logs to stdout."));
     const QCommandLineOption auto_quit_opt(QStringLiteral("auto-quit-ms"), QStringLiteral("Auto exit after N ms."), QStringLiteral("ms"), QStringLiteral("0"));
-    const QCommandLineOption dbOpt("db", "SQLite history file (default: application data directory).", "path");
+    const QCommandLineOption dbOpt("db", "SQLite database file (default: application data directory). "
+                                       "With chunk storage, samples go to PATH.imc.", "path");
+    const QCommandLineOption storageOpt("storage", "Sample storage backend: sqlite|chunk.", "backend", "sqlite");
     const QCommandLineOption noStorage("no-storage", "Disable persistent history for this session.");
-    parser.addOptions({config_opt, source_opt, host_opt, port_opt, log_stdout_opt, auto_quit_opt, dbOpt, noStorage});
+    parser.addOptions({config_opt, source_opt, host_opt, port_opt, log_stdout_opt, auto_quit_opt,
+                       dbOpt, storageOpt, noStorage});
     parser.process(app);
+
+    using industrial::storage::Backend;
+    const auto storageMode = parser.value(storageOpt);
+    if (storageMode != QStringLiteral("sqlite") && storageMode != QStringLiteral("chunk")) {
+        std::cerr << "Invalid --storage value. Use sqlite or chunk.\n";
+        return 1;
+    }
+    if (parser.isSet(storageOpt) && parser.isSet(noStorage)) {
+        std::cerr << "--storage cannot be used with --no-storage.\n";
+        return 1;
+    }
+    const auto backend = storageMode == QStringLiteral("chunk") ? Backend::Chunk : Backend::Sqlite;
 
     const auto mode = parser.value(source_opt).toLower();
     industrial::core::SystemConfig config;
@@ -107,7 +122,7 @@ int main(int argc, char* argv[]) {
             std::cout << line.toUtf8().toStdString() << '\n' << std::flush;
         });
     }
-    const auto started = service.start(databasePath);
+    const auto started = service.start(databasePath, backend);
     if (!started.ok) {
         std::cerr << "Cannot start monitor: " << started.error << "\nUse --db PATH or --no-storage.\n";
         return 1;

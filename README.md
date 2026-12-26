@@ -2,6 +2,8 @@
 
 用一个 Windows 或 Linux 桌面窗口，同时观察 Linux 主机、NVIDIA GPU 和 Modbus TCP 设备。选择节点、设备和指标即可查看最近 60 秒的变化。断线时保留最后的有效值，标记过期，并在曲线上留出缺口。
 
+**v0.4 · W9** 监控端和 `bench` 现可选择 SQLite 或 IMC1 分块文件。分块存储支持时间索引、只读快照和写进程异常退出后的恢复。[切换方法与验收记录](docs/w9_storage.md)
+
 **v0.3 · W1～W6** 已支持 GPU 过热、显存占用过高和疑似训练空转告警。点击告警可查看触发前后各 30 秒的曲线，按节点、测点和时间筛选原始样本并导出 CSV。[A100 免 root 部署与 SSH 隧道](docs/a100_deploy.md)
 
 **W7 · 存储基准** 新增独立命令行工具 [bench](apps/bench)，可复现 SQLite WAL 百万点写入、重开校验与范围查询。[实测数据与复现步骤](docs/w7/README.md)
@@ -89,7 +91,7 @@ build-win-debug\apps\monitor\monitor.exe --source mock --db build-win-debug\demo
 build-win-debug\apps\monitor\monitor.exe --source mock --db build-win-debug\demo.db
 ```
 
-- 写线程使用独立 SQLite 连接、WAL 和 `synchronous=FULL`。队列满 500 点或首条等待达到 200 ms 时提交，每次事务最多 500 点。退出时先停止采集，再排空队列、关闭连接并等待线程结束。
+- 默认后端的写线程使用独立 SQLite 连接、WAL 和 `synchronous=FULL`。队列满 500 点或首条等待达到 200 ms 时提交，每次事务最多 500 点。退出时先停止采集，再排空队列、关闭连接并等待线程结束。
 - 队列容量 50,000 点，在途点另计。达到 40,000 点时界面警告。剩余空间不足时整批拒收并累计拒收数，实时曲线继续更新。写入失败会停止后续写入，显示原因和失败计数。退出码 1 表示启动失败，2 表示历史写入异常或发生拒收。
 - 样本按 `(run_id, seq)` 去重。断线时只标记过期，不把旧值重复写入历史。当前未启用自动清理，需留意磁盘空间。告警事件单独写入 `alarms` 表，连接事件表仍为预留。
 
@@ -143,7 +145,7 @@ build-win-debug\apps\monitor\monitor.exe --source mock --db build-win-debug\demo
 
 ## W8 · 二进制分块存储
 
-[ChunkStore](src/storage/src/chunk_store.cpp) 与 SQLite 实现共用 `SampleStore` 接口。每批按测点分组，每条样本固定 29 字节。块和批次分别做 CRC32 校验。只读打开时会忽略未写完的尾批，写入端会拒绝在残缺文件后继续追加。
+[ChunkStore](src/storage/src/chunk_store.cpp) 与 SQLite 实现共用 `SampleStore` 接口。每批按测点分组，每条样本固定 29 字节。块和批次分别做 CRC32 校验。只读打开时仅返回完整批次。[双端命令与格式规范](docs/w8_chunk_format.md)
 
 Windows 和 WSL2 分别使用 256、1024 点的块上限写入 100 万点。关闭重开后逐字段核对通过，两个平台在相同配置下生成的文件逐字节一致。构建 Release 版的 `chunk_check` 后可快速复验。
 
@@ -151,7 +153,19 @@ Windows 和 WSL2 分别使用 256、1024 点的块上限写入 100 万点。关�
 ./build-linux-release/apps/bench/chunk_check --block 256 --samples 65537
 ```
 
-监控端仍使用 SQLite。当前分块查询会顺序扫描文件，提交时刷新文件缓冲，未验证掉电持久性。块索引、异常尾部恢复和监控端存储切换安排在 W9。[双端命令与格式规范](docs/w8_chunk_format.md)
+## W9 · 时间索引与异常恢复
+
+默认使用 `--storage sqlite`。在 Windows 上用模拟数据试用分块存储，可运行以下命令。
+
+```bat
+build-win-debug\apps\monitor\monitor.exe --source mock --storage chunk --db build-win-debug\demo.db
+```
+
+样本写入 `demo.db.imc`，告警仍写入 `demo.db`。历史查询、告警回溯和 CSV 导出读取启动时选定的样本库。切换后端不会自动迁移旧样本。
+
+- 每个测点按块记录时间范围。有序且不重叠时用二分查找，乱序时检查目录并只读取相交块。并发查询使用已提交批次的只读快照。
+- 写入端重启时先备份并核对不完整的尾批，再截到上一个完整批次。完整批次校验失败时停止打开，保留原文件。
+- 两种后端的 100 组固定查询结果一致。WSL2 强杀写入进程后，4,096 个已提交样本全部恢复，重放后共 8,192 个唯一样本。验证范围仅限进程异常退出，未覆盖掉电。[测试结果和复现步骤](docs/w9_storage.md)
 
 ## 代码与数据流
 
@@ -162,9 +176,12 @@ flowchart LR
     M["Modbus TCP 设备 / 模拟器"] --> C
     C --> B["最新快照 + 60 秒缓存"]
     B -->|"每 50 ms 读取"| G["Qt Widgets · QPainter 曲线"]
-    C --> Q["有界写队列"] --> W["批量写线程"] --> DB["SQLite WAL"]
+    C --> Q["有界写队列"] --> W["批量写线程"]
+    W -->|默认| DB["SQLite WAL"]
+    W -->|可选| I["IMC1 分块文件"]
     C --> E["每张 GPU 独立判断告警"] --> F["告警写线程"] --> DB
     DB --> R["后台只读查询"] --> G
+    I --> R
 ```
 
 - [Linux 代理](apps/node_agent) 使用 POSIX 非阻塞套接字和 `poll` 服务多个客户端。GPU 查询通过独立子进程执行，超时后清理，主机采样继续。
@@ -183,7 +200,7 @@ flowchart LR
 | W6 | GPU 告警、前后各 30 秒回溯、原始 CSV 导出和部署指南 | ✅ v0.3 |
 | W7 | Windows 与 WSL2 ext4 的百万点 SQLite WAL 基准 | ✅ |
 | W8 | 二进制分块、CRC32、批次提交和跨平台往返验证 | ✅ |
-| W9 | 时间索引、崩溃恢复和存储切换 | 计划中 |
+| W9 | 时间索引、崩溃恢复和存储切换 | ✅ v0.4 |
 | W10 | 性能对照、稳态测试和发布打包 | 计划中 |
 
 实验室 A100 是后续部署目标，当前硬件验证使用 RTX 4050。详细任务、存储格式设计和性能验收指标见[开发计划](工业设备监控系统_12周开发计划.md)。

@@ -32,7 +32,7 @@ std::uint64_t fileBytes(const QString& path, bool required = false) {
         return 0;
     }
     if (!info.isFile()) {
-        throw std::runtime_error("Cannot measure SQLite file: " + path.toStdString());
+        throw std::runtime_error("Cannot measure storage file: " + path.toStdString());
     }
     return static_cast<std::uint64_t>(info.size());
 }
@@ -87,14 +87,15 @@ std::size_t verifyAll(storage::SampleStore& store, std::span<const storage::Stor
 } // namespace
 
 RunResult run(const std::string& path, std::span<const storage::StoredSample> rows,
-              std::size_t batchSize, std::size_t repetitions) {
+              std::size_t batchSize, std::size_t repetitions, storage::Backend backend) {
     if (rows.empty() || batchSize == 0 || repetitions == 0) {
         throw std::runtime_error("Benchmark requires rows, a positive batch size and repetitions");
     }
     if (rows.back().sample.ts_ms == storage::RangeQuery{}.end_ms) {
         throw std::runtime_error("Benchmark timestamp exceeds the queryable range");
     }
-    const auto dbPath = QString::fromStdString(path);
+    const storage::StorageConfig config{path, backend};
+    const auto dbPath = QString::fromStdString(config.samplePath());
     if (QFileInfo::exists(dbPath)) {
         throw std::runtime_error("Benchmark requires a new database path: " + path);
     }
@@ -103,15 +104,15 @@ RunResult run(const std::string& path, std::span<const storage::StoredSample> ro
     result.commit_ms.reserve(1 + (rows.size() - 1) / batchSize);
     result.single_ms.reserve(repetitions);
     result.multi_ms.reserve(repetitions);
-    auto writer = storage::makeSqliteStore();
-    check(writer->open(path), "Open SQLite writer");
+    auto writer = storage::makeStore(config);
+    check(writer->open(config.samplePath()), "Open sample writer");
     const auto writeStart = Clock::now();
     for (std::size_t offset = 0; offset < rows.size();) {
         const auto batch = rows.subspan(offset, std::min(batchSize, rows.size() - offset));
         const auto start = Clock::now();
         const auto committed = writer->appendBatch(batch);
         result.commit_ms.push_back(elapsedMs(start));
-        check(committed, "Append SQLite batch");
+        check(committed, "Append sample batch");
         if (committed.value != batch.size()) {
             throw std::runtime_error("Incorrect committed count for batch at row "
                 + std::to_string(offset) + " (expected " + std::to_string(batch.size())
@@ -121,14 +122,18 @@ RunResult run(const std::string& path, std::span<const storage::StoredSample> ro
     }
     const auto flushed = writer->flush();
     result.write_ms = elapsedMs(writeStart);
-    check(flushed, "Flush SQLite writer");
+    check(flushed, "Flush sample writer");
     if (!flushed.value) {
-        throw std::runtime_error("SQLite writer did not flush");
+        throw std::runtime_error("Sample writer did not flush");
     }
     result.db_bytes = fileBytes(dbPath, true);
-    result.wal_bytes = fileBytes(dbPath + QStringLiteral("-wal"));
-    result.aux_bytes = fileBytes(dbPath + QStringLiteral("-shm"))
-        + fileBytes(dbPath + QStringLiteral("-journal"));
+    if (backend == storage::Backend::Sqlite) {
+        result.wal_bytes = fileBytes(dbPath + QStringLiteral("-wal"));
+        result.aux_bytes = fileBytes(dbPath + QStringLiteral("-shm"))
+            + fileBytes(dbPath + QStringLiteral("-journal"));
+    } else {
+        result.aux_bytes = fileBytes(dbPath + QStringLiteral(".lock"));
+    }
     writer->close();
     writer.reset();
 
@@ -139,9 +144,9 @@ RunResult run(const std::string& path, std::span<const storage::StoredSample> ro
         .end_ms = first.ts_ms + 1,
         .limit = 1,
     };
-    auto reader = storage::makeSqliteStore();
+    auto reader = storage::makeStore(config);
     const auto reopenStart = Clock::now();
-    check(reader->open(path, true), "Reopen SQLite reader");
+    check(reader->open(config.samplePath(), true), "Reopen sample reader");
     const auto reopened = reader->queryRange(firstRead);
     result.reopen_ms = elapsedMs(reopenStart);
     checkRows(reopened, reference(rows, firstRead), firstRead, "First read after reopen");

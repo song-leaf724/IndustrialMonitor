@@ -1,5 +1,7 @@
 # W8 · IMC1 二进制分块文件
 
+本文记录 W8 的文件格式和当时的读写行为。W9 沿用相同的字节布局，查询和恢复规则见 [W9 存储说明](w9_storage.md)。
+
 [ChunkStore](../src/storage/src/chunk_store.cpp) 实现 [SampleStore](../src/storage/include/industrial/storage/sample_store.h) 的五个方法。调用 `makeChunkStore(256)` 创建实例，参数控制每个测点在一个块中的最大样本数。默认 256，取值范围为 1 到 1,000,000。读取时直接按文件中的记录数解码，无需提供原写入参数。
 
 ## 写入和读取
@@ -78,7 +80,7 @@ CRC32 使用 IEEE 反射多项式 `0xEDB88320`，初始值和最终异或值均�
 | 完整批次的校验值、长度、字典、样本字段或提交标记错误 | 报错，避免把损坏数据当成正常结束 |
 | 追加时文件大小变化或发生写入错误 | 停止接受新写入，需关闭并重新检查文件 |
 
-提交成功表示 `QFile::flush()` 成功。本版没有调用 `fsync` 或 `FlushFileBuffers`，不承诺掉电后持久化。W9 将增加块目录、异常退出后的尾部隔离和监控端的存储选择。
+提交成功表示 `QFile::flush()` 成功。本版没有调用 `fsync` 或 `FlushFileBuffers`，不承诺掉电后持久化。
 
 ## 复现往返检查
 

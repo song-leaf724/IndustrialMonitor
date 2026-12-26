@@ -2,6 +2,8 @@
 
 #include "industrial/storage/sample_store.h"
 
+#include <string_view>
+
 namespace industrial::storage::chunk {
 
 using Bytes = std::vector<std::uint8_t>;
@@ -18,5 +20,34 @@ Bytes fileHeader();
 Result<std::size_t> batchBytes(View header);
 Result<Bytes> encode(std::span<const StoredSample> rows, std::size_t blockSize);
 Result<std::vector<StoredSample>> decode(View batch);
+
+struct BlockInfo {
+    std::int64_t minTs;
+    std::int64_t maxTs;
+    std::size_t length;
+    std::uint32_t checksum;
+
+    bool operator==(const BlockInfo&) const = default;
+};
+
+struct BlockDescriptor {
+    BlockInfo info;
+    std::size_t offset;
+    std::string_view pointId;
+    std::string_view deviceId;
+};
+
+using RunDictionary = std::vector<std::string>;
+
+struct BatchDirectory {
+    RunDictionary runs;
+    std::vector<BlockDescriptor> blocks;
+};
+
+// Read only the dictionary and block descriptors of a validated batch.
+// Descriptor string views refer to batch.
+Result<BatchDirectory> describeBatch(View batch);
+Result<std::vector<StoredSample>> decodeBlock(View bytes, const RunDictionary& runs,
+                                              const BlockInfo& expected);
 
 } // namespace industrial::storage::chunk

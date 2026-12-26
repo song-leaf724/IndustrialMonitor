@@ -1,19 +1,42 @@
 #include "industrial/storage/chunk_store.h"
 
 #include "chunk_codec.h"
+#include "chunk_directory.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QLockFile>
+#include <QUuid>
 
 #include <algorithm>
 #include <array>
-#include <tuple>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace industrial::storage {
+
+struct ChunkSnapshots::Impl {
+    struct Published {
+        std::weak_ptr<const chunk::Directory> directory;
+        qint64 committedEnd;
+    };
+
+    std::mutex mutex;
+    std::map<QString, Published> writers;
+    std::string recoveredTail;
+};
+
+ChunkSnapshots::ChunkSnapshots() : impl_(std::make_unique<Impl>()) {}
+ChunkSnapshots::~ChunkSnapshots() = default;
+
+std::string ChunkSnapshots::recoveryPath() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->recoveredTail;
+}
 
 namespace {
 
@@ -27,11 +50,6 @@ QString absoluteStorePath(const std::string& path) {
     }
     const auto parent = info.absoluteDir().canonicalPath();
     return parent.isEmpty() ? info.absoluteFilePath() : QDir(parent).filePath(info.fileName());
-}
-
-bool sampleLess(const StoredSample& left, const StoredSample& right) {
-    return std::tie(left.sample.ts_ms, left.run_id, left.sample.seq)
-        < std::tie(right.sample.ts_ms, right.run_id, right.sample.seq);
 }
 
 struct Index {
@@ -57,9 +75,12 @@ struct Index {
     }
 };
 
+} // namespace
+
 class ChunkStore final : public SampleStore {
 public:
-    explicit ChunkStore(std::size_t blockSize) : blockSize_(blockSize) {}
+    ChunkStore(std::size_t blockSize, std::shared_ptr<ChunkSnapshots> snapshots)
+        : blockSize_(blockSize), snapshots_(std::move(snapshots)) {}
     ~ChunkStore() override { close(); }
 
     Result<bool> open(const std::string& path, bool readOnly) override;
@@ -68,17 +89,23 @@ public:
     Result<Rows> queryRange(const RangeQuery& range) override;
     void close() override;
 
+    Result<bool> visitRange(RangeQuery range, const std::function<bool(const StoredSample&)>& visit,
+                            std::stop_token stop);
+
 private:
-    template <typename Visitor>
-    Result<qint64> scan(qint64 end, bool allowIncomplete, Visitor&& visit);
+    Result<qint64> scan(qint64 end, Index& verified, chunk::Directory& directory);
+    Result<bool> recoverTail(qint64 end);
 
     bool readExact(std::span<std::uint8_t> bytes);
     bool writeExact(chunk::View bytes);
     std::string fileError(const char* operation) const;
 
     const std::size_t blockSize_;
+    const std::shared_ptr<ChunkSnapshots> snapshots_;
     QFile file_;
     std::unique_ptr<QLockFile> writerLock_;
+    std::shared_ptr<chunk::Directory> writableDirectory_;
+    std::shared_ptr<const chunk::Directory> readDirectory_;
     Index index_;
     qint64 committedEnd_ = 0;
     bool readOnly_ = false;
@@ -105,8 +132,7 @@ std::string ChunkStore::fileError(const char* operation) const {
     return std::string(operation) + ": " + file_.errorString().toStdString();
 }
 
-template <typename Visitor>
-Result<qint64> ChunkStore::scan(qint64 end, bool allowIncomplete, Visitor&& visit) {
+Result<qint64> ChunkStore::scan(qint64 end, Index& verified, chunk::Directory& directory) {
     using ScanResult = Result<qint64>;
     if (end == 0) {
         return ScanResult::success(0);
@@ -150,18 +176,23 @@ Result<qint64> ChunkStore::scan(qint64 end, bool allowIncomplete, Visitor&& visi
         if (!readExact(std::span(batch).subspan(batchHeader.size()))) {
             return ScanResult::failure(fileError("Read chunk batch"));
         }
-        auto decoded = chunk::decode(batch);
+        const auto decoded = chunk::decode(batch);
         if (!decoded.ok) {
-            return ScanResult::failure(std::move(decoded.error));
+            return ScanResult::failure(decoded.error);
         }
-        auto visited = visit(decoded.value);
-        if (!visited.ok) {
-            return ScanResult::failure(std::move(visited.error));
+        for (const auto& row : decoded.value) {
+            if (verified.contains(row)) {
+                return ScanResult::failure("Duplicate sample identity in chunk file");
+            }
+            if (!verified.add(row)) {
+                return ScanResult::failure("Point belongs to a different device: " + row.sample.point_id);
+            }
+        }
+        const auto indexed = directory.addBatch(batch, offset);
+        if (!indexed.ok) {
+            return ScanResult::failure(indexed.error);
         }
         offset += static_cast<qint64>(length.value);
-    }
-    if (!allowIncomplete && offset != end) {
-        return ScanResult::failure("Incomplete final chunk batch");
     }
     return ScanResult::success(offset);
 }
@@ -198,34 +229,72 @@ Result<bool> ChunkStore::open(const std::string& path, bool readOnly) {
     if (!file_.open(mode | QIODevice::Unbuffered)) {
         return fail(fileError("Open chunk file"));
     }
-    const auto size = file_.size();
+    if (readOnly && snapshots_) {
+        {
+            std::lock_guard lock(snapshots_->impl_->mutex);
+            const auto& writers = snapshots_->impl_->writers;
+            const auto it = writers.find(name);
+            if (it != writers.end()) {
+                readDirectory_ = it->second.directory.lock();
+                committedEnd_ = it->second.committedEnd;
+            }
+        }
+        if (readDirectory_) {
+            if (file_.size() >= committedEnd_) return Result<bool>::success(true);
+            return fail("Published chunk snapshot is longer than the file");
+        }
+    }
+    auto size = file_.size();
     if (size == 0 && !readOnly) {
         const auto header = chunk::fileHeader();
-        if (!writeExact(header) || !file_.flush()) {
-            return fail(fileError("Write chunk file header"));
-        }
-        committedEnd_ = static_cast<qint64>(header.size());
-        return Result<bool>::success(true);
+        if (!writeExact(header) || !file_.flush()) return fail(fileError("Write chunk file header"));
+        size = static_cast<qint64>(header.size());
     }
 
+    auto directory = std::make_shared<chunk::Directory>();
     Index verified;
-    const auto scanned = scan(size, readOnly, [&verified](const Rows& rows) {
-        for (const auto& row : rows) {
-            if (verified.contains(row)) {
-                return Result<bool>::failure("Duplicate sample identity in chunk file");
-            }
-            if (!verified.add(row)) {
-                return Result<bool>::failure("Point belongs to a different device: " + row.sample.point_id);
-            }
-        }
-        return Result<bool>::success(true);
-    });
-    if (!scanned.ok) {
-        return fail(scanned.error);
-    }
+    const auto scanned = scan(size, verified, *directory);
+    if (!scanned.ok) return fail(scanned.error);
     committedEnd_ = scanned.value;
-    if (!readOnly) {
-        index_ = std::move(verified);
+    if (readOnly) {
+        readDirectory_ = std::move(directory);
+        return Result<bool>::success(true);
+    }
+    if (committedEnd_ != size) {
+        const auto recovered = recoverTail(size);
+        if (!recovered.ok) return fail(recovered.error);
+    }
+    index_ = std::move(verified);
+    writableDirectory_ = std::move(directory);
+    if (snapshots_) {
+        std::lock_guard lock(snapshots_->impl_->mutex);
+        snapshots_->impl_->writers[name] = {writableDirectory_, committedEnd_};
+        if (committedEnd_ == size) snapshots_->impl_->recoveredTail.clear();
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> ChunkStore::recoverTail(qint64 end) {
+    // scan() reaches here only for a short header or a frame with a valid,
+    // bounded length extending beyond EOF. Never truncate a failed checksum.
+    const auto n = end - committedEnd_;
+    if (n <= 0 || n > static_cast<qint64>(chunk::maxBodyBytes + chunk::batchHeaderSize + 8)
+        || !file_.seek(committedEnd_)) return Result<bool>::failure("Invalid chunk tail boundary");
+    const auto tail = file_.read(n);
+    if (tail.size() != n) return Result<bool>::failure(fileError("Read incomplete chunk tail"));
+    const auto path = file_.fileName() + ".tail-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QFile backup(path);
+    if (!backup.open(QIODevice::ReadWrite | QIODevice::NewOnly) ||
+        backup.write(tail) != n || !backup.flush() || !backup.seek(0) || backup.readAll() != tail) {
+        return Result<bool>::failure("Cannot preserve incomplete tail at " + path.toStdString());
+    }
+    backup.close();
+    if (file_.size() != end || !file_.resize(committedEnd_) || !file_.flush())
+        return Result<bool>::failure("Cannot isolate tail, saved at " + path.toStdString());
+    qWarning().noquote() << "Isolated" << n << "incomplete chunk bytes in" << path;
+    if (snapshots_) {
+        std::lock_guard lock(snapshots_->impl_->mutex);
+        snapshots_->impl_->recoveredTail = path.toStdString();
     }
     return Result<bool>::success(true);
 }
@@ -274,7 +343,16 @@ Result<std::size_t> ChunkStore::appendBatch(std::span<const StoredSample> sample
     if (!writeExact(encoded.value) || !file_.flush()) {
         return AppendResult::failure(fileError("Commit chunk batch"));
     }
+    // Serialize only publication and snapshot acquisition, never block readers
+    // during file I/O. A reader holding a previous directory keeps it immutable.
+    std::unique_lock<std::mutex> guard;
+    if (snapshots_) guard = std::unique_lock(snapshots_->impl_->mutex);
+    if (writableDirectory_.use_count() > 1)
+        writableDirectory_ = std::make_shared<chunk::Directory>(*writableDirectory_);
+    const auto added = writableDirectory_->addBatch(encoded.value, committedEnd_);
+    if (!added.ok) return AppendResult::failure(added.error);
     committedEnd_ += static_cast<qint64>(encoded.value.size());
+    if (snapshots_) snapshots_->impl_->writers[file_.fileName()] = {writableDirectory_, committedEnd_};
     poisoned_ = false;
     return AppendResult::success(rows.size());
 }
@@ -297,42 +375,40 @@ Result<Rows> ChunkStore::queryRange(const RangeQuery& range) {
     if (!file_.isOpen()) {
         return Result<Rows>::failure("Chunk store is closed");
     }
-    if (range.start_ms >= range.end_ms) {
-        return Result<Rows>::success({});
-    }
+    const auto& directory = readOnly_ ? *readDirectory_ : *writableDirectory_;
+    return directory.query(file_, range);
+}
 
-    Rows result;
-    const auto leastFirst = [](const StoredSample& left, const StoredSample& right) {
-        return sampleLess(right, left);
-    };
-    const auto scanned = scan(committedEnd_, false, [&](Rows& rows) {
-        for (auto& row : rows) {
-            if (row.sample.ts_ms < range.start_ms || row.sample.ts_ms >= range.end_ms
-                || (!range.point_id.empty() && range.point_id != row.sample.point_id)
-                || (!range.device_id.empty() && range.device_id != row.device_id)) {
-                continue;
-            }
-            if (range.limit == 0) {
-                result.push_back(std::move(row));
-            } else if (result.size() < range.limit) {
-                result.push_back(std::move(row));
-                std::push_heap(result.begin(), result.end(), leastFirst);
-            } else if (sampleLess(result.front(), row)) {
-                std::pop_heap(result.begin(), result.end(), leastFirst);
-                result.back() = std::move(row);
-                std::push_heap(result.begin(), result.end(), leastFirst);
-            }
+Result<bool> ChunkStore::visitRange(RangeQuery range, const std::function<bool(const StoredSample&)>& visit,
+                                    std::stop_token stop) {
+    if (range.start_ms >= range.end_ms) return Result<bool>::success(true);
+    range.limit = 0;
+    auto boundaries = readDirectory_->boundaries(range);
+    const auto end = range.end_ms;
+    // Never split a timestamp across windows, including overlapping/out-of-order blocks.
+    for (std::size_t i = 63; ; i += 64) {
+        if (stop.stop_requested()) return Result<bool>::success(false);
+        range.end_ms = i < boundaries.size() ? boundaries[i] : end;
+        auto window = queryRange(range);
+        if (!window.ok) return Result<bool>::failure(window.error);
+        for (const auto& row : window.value) {
+            if (stop.stop_requested() || !visit(row)) return Result<bool>::success(false);
         }
-        return Result<bool>::success(true);
-    });
-    if (!scanned.ok) {
-        return Result<Rows>::failure(scanned.error);
+        if (range.end_ms == end) break;
+        range.start_ms = range.end_ms;
     }
-    std::sort(result.begin(), result.end(), sampleLess);
-    return Result<Rows>::success(std::move(result));
+    return Result<bool>::success(true);
 }
 
 void ChunkStore::close() {
+    if (snapshots_) {
+        std::lock_guard lock(snapshots_->impl_->mutex);
+        if (writableDirectory_) snapshots_->impl_->writers.erase(file_.fileName());
+        // Pair the last reader's release with the writer's copy-on-write decision.
+        readDirectory_.reset();
+    }
+    writableDirectory_.reset();
+    readDirectory_.reset();
     file_.close();
     writerLock_.reset();
     index_ = {};
@@ -341,10 +417,22 @@ void ChunkStore::close() {
     poisoned_ = false;
 }
 
-} // namespace
-
 std::unique_ptr<SampleStore> makeChunkStore(std::size_t blockSize) {
-    return std::make_unique<ChunkStore>(blockSize);
+    return makeChunkStore(blockSize, {});
+}
+
+std::unique_ptr<SampleStore> makeChunkStore(std::size_t blockSize, std::shared_ptr<ChunkSnapshots> snapshots) {
+    return std::make_unique<ChunkStore>(blockSize, std::move(snapshots));
+}
+
+Result<bool> visitChunkRange(const std::string& path, std::shared_ptr<ChunkSnapshots> snapshots,
+                             RangeQuery range, const std::function<bool(const StoredSample&)>& visit,
+                             std::stop_token stop) {
+    if (stop.stop_requested()) return Result<bool>::success(false);
+    ChunkStore reader(256, std::move(snapshots));
+    auto opened = reader.open(path, true);
+    if (!opened.ok) return opened;
+    return reader.visitRange(range, visit, stop);
 }
 
 } // namespace industrial::storage

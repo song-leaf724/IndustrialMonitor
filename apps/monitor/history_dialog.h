@@ -1,5 +1,7 @@
 #pragma once
 
+#include "industrial/storage/storage_config.h"
+
 #include <QDialog>
 #include <QString>
 
@@ -13,15 +15,12 @@ class QLineEdit;
 class QPushButton;
 class QTableWidget;
 
-namespace industrial::storage {
-struct RangeQuery;
-}
-
 class HistoryDialog final : public QDialog {
     Q_OBJECT
 
 public:
     explicit HistoryDialog(const QString& dbPath, QWidget* parent = nullptr);
+    explicit HistoryDialog(industrial::storage::StorageConfig storage, QWidget* parent = nullptr);
     ~HistoryDialog() override;
 
     void setFilters(const QString& deviceId, const QString& pointId,
@@ -34,7 +33,7 @@ private:
     void exportCsv();
     void cancelExport();
 
-    QString dbPath_;
+    industrial::storage::StorageConfig storage_;
     QLineEdit* deviceInput_ = nullptr;
     QLineEdit* pointInput_ = nullptr;
     QCheckBox* timeFilter_ = nullptr;

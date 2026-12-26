@@ -78,6 +78,129 @@ struct PointRows {
     std::vector<const StoredSample*> rows;
 };
 
+struct BatchView {
+    std::uint32_t rowCount;
+    std::uint32_t blockCount;
+    std::vector<std::string_view> runs;
+    View blocks;
+};
+
+Result<BatchView> readBatch(View batch) {
+    const auto size = batchBytes(batch);
+    if (!size.ok) {
+        return Result<BatchView>::failure(size.error);
+    }
+    if (batch.size() != size.value) {
+        return Result<BatchView>::failure("Incorrect chunk batch length");
+    }
+
+    Reader header(batch.first(batchHeaderSize));
+    header.skip(8);
+    const auto rowCount = header.number<std::uint32_t>();
+    const auto blockCount = header.number<std::uint32_t>();
+    const auto runCount = header.number<std::uint32_t>();
+    Reader body(batch.subspan(batchHeaderSize, batch.size() - batchHeaderSize - trailerSize));
+    std::vector<std::string_view> runs;
+    runs.reserve(runCount);
+    for (std::uint32_t i = 0; i < runCount; ++i) {
+        if (body.remaining().size() < sizeof(std::uint16_t)) {
+            return Result<BatchView>::failure("Incomplete chunk run dictionary");
+        }
+        const auto length = body.number<std::uint16_t>();
+        if (length == 0 || length > maxStringBytes || length > body.remaining().size()) {
+            return Result<BatchView>::failure("Invalid chunk run identifier length");
+        }
+        runs.push_back(body.text(length));
+    }
+    return Result<BatchView>::success({rowCount, blockCount, std::move(runs), body.remaining()});
+}
+
+struct BlockView {
+    BlockInfo info;
+    Metadata fields;
+    std::uint32_t count;
+    std::size_t stringBytes;
+    View records;
+};
+
+Result<BlockView> readBlock(View bytes) {
+    if (bytes.size() < blockHeaderSize + checksumSize) {
+        return Result<BlockView>::failure("Incomplete chunk block");
+    }
+    Reader block(bytes);
+    const auto magic = block.text(4);
+    const auto count = block.number<std::uint32_t>();
+    const auto payloadSize = block.number<std::uint32_t>();
+    const auto minTs = std::bit_cast<std::int64_t>(block.number<std::uint64_t>());
+    const auto maxTs = std::bit_cast<std::int64_t>(block.number<std::uint64_t>());
+    std::array<std::uint16_t, 4> lengths{};
+    std::size_t stringBytes = 0;
+    for (auto& length : lengths) {
+        length = block.number<std::uint16_t>();
+        if (length > maxStringBytes) {
+            return Result<BlockView>::failure("Invalid chunk point metadata length");
+        }
+        stringBytes += length;
+    }
+    if (magic != "BLK1" || count == 0 || count > maxRows || minTs > maxTs
+        || lengths[0] == 0 || lengths[1] == 0
+        || payloadSize != stringBytes + count * recordSize
+        || payloadSize > block.remaining().size() - checksumSize) {
+        return Result<BlockView>::failure("Invalid chunk block header");
+    }
+
+    const auto checkedBytes = blockHeaderSize + payloadSize;
+    Reader checksum(bytes.subspan(checkedBytes, checksumSize));
+    const BlockInfo info{minTs, maxTs, checkedBytes + checksumSize, checksum.number<std::uint32_t>()};
+    Metadata fields;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        fields[i] = block.text(lengths[i]);
+    }
+    return Result<BlockView>::success({info, fields, count, stringBytes,
+                                       block.remaining().first(count * recordSize)});
+}
+
+bool validBlockChecksum(View bytes, const BlockInfo& info) {
+    return crc32(bytes.first(info.length - checksumSize)) == info.checksum;
+}
+
+template <class Run>
+Result<bool> decodeRows(const BlockView& block, const std::vector<Run>& runs,
+                        std::vector<bool>& usedRuns, std::size_t& expandedBytes,
+                        std::vector<StoredSample>& rows) {
+    Reader records(block.records);
+    auto actualMinTs = std::numeric_limits<std::int64_t>::max();
+    auto actualMaxTs = std::numeric_limits<std::int64_t>::min();
+    for (std::uint32_t i = 0; i < block.count; ++i) {
+        const auto runIndex = records.number<std::uint32_t>();
+        const auto seq = records.number<std::uint64_t>();
+        const auto ts = std::bit_cast<std::int64_t>(records.number<std::uint64_t>());
+        const auto value = std::bit_cast<double>(records.number<std::uint64_t>());
+        const auto quality = records.number<std::uint8_t>();
+        if (runIndex >= runs.size() || !std::isfinite(value) || quality > 2) {
+            return Result<bool>::failure("Invalid chunk block sample");
+        }
+        const std::string_view run = runs[runIndex];
+        expandedBytes += block.stringBytes + run.size();
+        if (expandedBytes > maxBodyBytes) {
+            return Result<bool>::failure("Chunk batch metadata exceeds size limit");
+        }
+        if (!usedRuns.empty()) {
+            usedRuns[runIndex] = true;
+        }
+        actualMinTs = std::min(actualMinTs, ts);
+        actualMaxTs = std::max(actualMaxTs, ts);
+        rows.push_back({std::string(run), std::string(block.fields[1]),
+                        {std::string(block.fields[0]), ts, seq, value,
+                         static_cast<core::SampleQuality>(quality)},
+                        std::string(block.fields[2]), std::string(block.fields[3])});
+    }
+    if (actualMinTs != block.info.minTs || actualMaxTs != block.info.maxTs) {
+        return Result<bool>::failure("Incorrect chunk block timestamp bounds");
+    }
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 std::uint32_t crc32(View bytes) {
@@ -243,12 +366,9 @@ Result<Bytes> encode(std::span<const StoredSample> rows, std::size_t blockSize) 
 
 Result<std::vector<StoredSample>> decode(View batch) {
     using Decoded = Result<std::vector<StoredSample>>;
-    const auto size = batchBytes(batch);
-    if (!size.ok) {
-        return Decoded::failure(size.error);
-    }
-    if (batch.size() != size.value) {
-        return Decoded::failure("Incorrect chunk batch length");
+    const auto parsed = readBatch(batch);
+    if (!parsed.ok) {
+        return Decoded::failure(parsed.error);
     }
     const auto data = batch.first(batch.size() - trailerSize);
     Reader trailer(batch.last(trailerSize));
@@ -256,107 +376,107 @@ Result<std::vector<StoredSample>> decode(View batch) {
         return Decoded::failure("Invalid chunk batch trailer or checksum");
     }
 
-    Reader header(batch.first(batchHeaderSize));
-    header.skip(8);
-    const auto rowCount = header.number<std::uint32_t>();
-    const auto blockCount = header.number<std::uint32_t>();
-    const auto runCount = header.number<std::uint32_t>();
-    Reader body(data.subspan(batchHeaderSize));
-    std::vector<std::string_view> runs;
-    runs.reserve(runCount);
+    const auto& [rowCount, blockCount, runs, blocks] = parsed.value;
     std::unordered_set<std::string_view> uniqueRuns;
-    for (std::uint32_t i = 0; i < runCount; ++i) {
-        if (body.remaining().size() < sizeof(std::uint16_t)) {
-            return Decoded::failure("Incomplete chunk run dictionary");
-        }
-        const auto length = body.number<std::uint16_t>();
-        if (length == 0 || length > maxStringBytes || length > body.remaining().size()) {
-            return Decoded::failure("Invalid chunk run identifier length");
-        }
-        const auto run = body.text(length);
+    for (const auto run : runs) {
         if (!uniqueRuns.insert(run).second) {
             return Decoded::failure("Duplicate chunk run identifier");
         }
-        runs.push_back(run);
     }
 
     std::vector<StoredSample> rows;
     rows.reserve(rowCount);
     std::unordered_map<std::string_view, Metadata> points;
-    std::vector<bool> usedRuns(runCount);
+    std::vector<bool> usedRuns(runs.size());
     std::size_t expandedBytes = 0;
+    auto remaining = blocks;
     for (std::uint32_t i = 0; i < blockCount; ++i) {
-        const auto blockBytes = body.remaining();
-        if (blockBytes.size() < blockHeaderSize + checksumSize) {
-            return Decoded::failure("Incomplete chunk block");
+        const auto block = readBlock(remaining);
+        if (!block.ok) {
+            return Decoded::failure(block.error);
         }
-        Reader block(blockBytes);
-        const auto magic = block.text(4);
-        const auto count = block.number<std::uint32_t>();
-        const auto payloadSize = block.number<std::uint32_t>();
-        const auto minTs = std::bit_cast<std::int64_t>(block.number<std::uint64_t>());
-        const auto maxTs = std::bit_cast<std::int64_t>(block.number<std::uint64_t>());
-        std::array<std::uint16_t, 4> lengths{};
-        std::size_t stringBytes = 0;
-        for (auto& length : lengths) {
-            length = block.number<std::uint16_t>();
-            if (length > maxStringBytes) {
-                return Decoded::failure("Invalid chunk point metadata length");
-            }
-            stringBytes += length;
+        if (block.value.count > rowCount - rows.size()) {
+            return Decoded::failure("Incorrect chunk batch row count");
         }
-        if (magic != "BLK1" || count == 0 || count > rowCount - rows.size() || minTs > maxTs
-            || lengths[0] == 0 || lengths[1] == 0
-            || payloadSize != stringBytes + count * recordSize
-            || payloadSize > block.remaining().size() - checksumSize) {
-            return Decoded::failure("Invalid chunk block header");
-        }
-        const auto checkedBytes = blockHeaderSize + payloadSize;
-        Reader checksum(blockBytes.subspan(checkedBytes, checksumSize));
-        if (checksum.number<std::uint32_t>() != crc32(blockBytes.first(checkedBytes))) {
+        if (!validBlockChecksum(remaining, block.value.info)) {
             return Decoded::failure("Invalid chunk block checksum");
         }
 
-        Metadata fields;
-        for (std::size_t j = 0; j < fields.size(); ++j) {
-            fields[j] = block.text(lengths[j]);
-        }
+        const auto& fields = block.value.fields;
         const auto [point, inserted] = points.try_emplace(fields[0], fields);
         if (!inserted && point->second != fields) {
             return Decoded::failure("Conflicting metadata for point in chunk batch");
         }
-        auto actualMinTs = std::numeric_limits<std::int64_t>::max();
-        auto actualMaxTs = std::numeric_limits<std::int64_t>::min();
-        for (std::uint32_t j = 0; j < count; ++j) {
-            const auto runIndex = block.number<std::uint32_t>();
-            const auto seq = block.number<std::uint64_t>();
-            const auto ts = std::bit_cast<std::int64_t>(block.number<std::uint64_t>());
-            const auto value = std::bit_cast<double>(block.number<std::uint64_t>());
-            const auto quality = block.number<std::uint8_t>();
-            if (runIndex >= runs.size() || !std::isfinite(value) || quality > 2) {
-                return Decoded::failure("Invalid chunk block sample");
-            }
-            const auto run = runs[runIndex];
-            expandedBytes += stringBytes + run.size();
-            if (expandedBytes > maxBodyBytes) {
-                return Decoded::failure("Chunk batch metadata exceeds size limit");
-            }
-            usedRuns[runIndex] = true;
-            actualMinTs = std::min(actualMinTs, ts);
-            actualMaxTs = std::max(actualMaxTs, ts);
-            rows.push_back({std::string(run), std::string(fields[1]),
-                            {std::string(fields[0]), ts, seq, value,
-                             static_cast<core::SampleQuality>(quality)},
-                            std::string(fields[2]), std::string(fields[3])});
+        const auto decoded = decodeRows(block.value, runs, usedRuns, expandedBytes, rows);
+        if (!decoded.ok) {
+            return Decoded::failure(decoded.error);
         }
-        if (actualMinTs != minTs || actualMaxTs != maxTs) {
-            return Decoded::failure("Incorrect chunk block timestamp bounds");
-        }
-        body.skip(checkedBytes + checksumSize);
+        remaining = remaining.subspan(block.value.info.length);
     }
-    if (rows.size() != rowCount || !body.remaining().empty()
+    if (rows.size() != rowCount || !remaining.empty()
         || std::find(usedRuns.begin(), usedRuns.end(), false) != usedRuns.end()) {
         return Decoded::failure("Incorrect chunk batch row or run counts");
+    }
+    return Decoded::success(std::move(rows));
+}
+
+Result<BatchDirectory> describeBatch(View batch) {
+    const auto parsed = readBatch(batch);
+    if (!parsed.ok) {
+        return Result<BatchDirectory>::failure(parsed.error);
+    }
+
+    const auto& [rowCount, blockCount, runs, blocks] = parsed.value;
+    BatchDirectory directory;
+    directory.runs.assign(runs.begin(), runs.end());
+    directory.blocks.reserve(blockCount);
+    auto remaining = blocks;
+    auto offset = batch.size() - trailerSize - remaining.size();
+    std::size_t rows = 0;
+    for (std::uint32_t i = 0; i < blockCount; ++i) {
+        const auto block = readBlock(remaining);
+        if (!block.ok) {
+            return Result<BatchDirectory>::failure(block.error);
+        }
+        const auto& entry = block.value;
+        if (entry.count > rowCount - rows) {
+            return Result<BatchDirectory>::failure("Incorrect chunk batch row count");
+        }
+        directory.blocks.push_back({entry.info, offset, entry.fields[0], entry.fields[1]});
+        rows += entry.count;
+        offset += entry.info.length;
+        remaining = remaining.subspan(entry.info.length);
+    }
+    if (rows != rowCount || !remaining.empty()) {
+        return Result<BatchDirectory>::failure("Incorrect chunk batch block or row counts");
+    }
+    return Result<BatchDirectory>::success(std::move(directory));
+}
+
+Result<std::vector<StoredSample>> decodeBlock(View bytes, const RunDictionary& runs,
+                                              const BlockInfo& expected) {
+    using Decoded = Result<std::vector<StoredSample>>;
+    const auto block = readBlock(bytes);
+    if (!block.ok) {
+        return Decoded::failure(block.error);
+    }
+    if (block.value.info.length != bytes.size()) {
+        return Decoded::failure("Incorrect chunk block length");
+    }
+    if (!validBlockChecksum(bytes, block.value.info)) {
+        return Decoded::failure("Invalid chunk block checksum");
+    }
+    if (block.value.info != expected) {
+        return Decoded::failure("Chunk block no longer matches directory");
+    }
+
+    std::vector<StoredSample> rows;
+    rows.reserve(block.value.count);
+    std::vector<bool> usedRuns;
+    std::size_t expandedBytes = 0;
+    const auto decoded = decodeRows(block.value, runs, usedRuns, expandedBytes, rows);
+    if (!decoded.ok) {
+        return Decoded::failure(decoded.error);
     }
     return Decoded::success(std::move(rows));
 }

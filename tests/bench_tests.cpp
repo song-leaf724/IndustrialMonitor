@@ -138,6 +138,10 @@ private slots:
         QCOMPARE(r.multi_ms.size(), std::size_t{4});
         QVERIFY(r.db_bytes > 0 && r.wal_bytes > 0);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, bench::run(path, rows, 500, 4));
+        const auto chunks = bench::run(path, rows, 500, 4, storage::Backend::Chunk);
+        QCOMPARE(chunks.verified, rows.size());
+        QCOMPARE(chunks.commit_ms.size(), std::size_t{17});
+        QVERIFY(chunks.db_bytes > 0 && chunks.wal_bytes == 0);
     }
 
     void matchesSqliteAfterReopen() {

@@ -25,12 +25,13 @@ struct Curve {
     int samples = 0;
 };
 
-Curve readCurve(const std::string& path, const std::string& point, qint64 start) {
-    auto reader = industrial::storage::makeSqliteStore();
+Curve readCurve(const industrial::storage::StorageConfig& storage, const std::string& point, qint64 start) {
+    auto reader = industrial::storage::makeStore(storage);
     Curve result;
-    auto opened = reader->open(path, true);
-    if (!opened.ok) {
-        result.error = QString::fromStdString(opened.error);
+    auto opened = reader->open(storage.samplePath(), true);
+    if (!opened.ok || !opened.value) {
+        result.error = opened.error.empty() ? QStringLiteral("无法打开样本存储")
+                                           : QString::fromStdString(opened.error);
         return result;
     }
     const auto rows = reader->queryRange({point, start - halfWindow, start + halfWindow});
@@ -78,6 +79,11 @@ AlarmDialog::AlarmDialog(MonitorService& service, QWidget* parent)
     ack_->setObjectName("alarmAckButton");
     reload_ = new QPushButton("刷新曲线", this);
     history_ = new QPushButton("查看原始样本", this);
+    if (!service_.databasePath().isEmpty()) {
+        const auto samplePath = QString::fromStdString(service_.storageConfig().samplePath());
+        reload_->setToolTip(samplePath);
+        history_->setToolTip(samplePath);
+    }
     for (auto* button : {ack_, reload_, history_}) actions->addWidget(button);
     layout->addLayout(actions);
     chart_ = new TrendChart(this, true);
@@ -89,7 +95,7 @@ AlarmDialog::AlarmDialog(MonitorService& service, QWidget* parent)
     connect(reload_, &QPushButton::clicked, this, &AlarmDialog::loadCurve);
     connect(history_, &QPushButton::clicked, this, [this] {
         if (!selected_) return;
-        auto* dialog = new HistoryDialog(service_.databasePath(), this);
+        auto* dialog = new HistoryDialog(service_.storageConfig(), this);
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setFilters({}, QString::fromStdString(selected_->point_id),
                            QDateTime::fromMSecsSinceEpoch(selected_->start_ms - halfWindow),
@@ -159,5 +165,7 @@ void AlarmDialog::loadCurve() {
             ? QStringLiteral("%1 · 触发前后各 30 秒 · 已提交 %2 点").arg(QString::fromStdString(point)).arg(curve.samples)
             : curve.error);
     });
-    watcher->setFuture(QtConcurrent::run(readCurve, service_.databasePath().toStdString(), point, start));
+    watcher->setFuture(QtConcurrent::run([storage = service_.storageConfig(), point, start] {
+        return readCurve(storage, point, start);
+    }));
 }

@@ -168,9 +168,11 @@ void MainWindow::buildUi() {
     auto* historyButton = new QPushButton(QStringLiteral("历史记录"), central);
     historyButton->setObjectName("historyButton");
     historyButton->setEnabled(service_ && !service_->databasePath().isEmpty());
-    if (service_) historyButton->setToolTip(service_->databasePath());
+    if (historyButton->isEnabled()) {
+        historyButton->setToolTip(QString::fromStdString(service_->storageConfig().samplePath()));
+    }
     connect(historyButton, &QPushButton::clicked, this, [this] {
-        auto* dialog = new HistoryDialog(service_->databasePath(), this);
+        auto* dialog = new HistoryDialog(service_->storageConfig(), this);
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->open();
     });
@@ -240,7 +242,8 @@ void MainWindow::buildUi() {
     storageSummary_->setObjectName("storageSummary");
     storageSummary_->setTextFormat(Qt::PlainText);
     storageSummary_->setWordWrap(true);
-    storageSummary_->setVisible(service_ && !service_->databasePath().isEmpty());
+    storageSummary_->setVisible(historyButton->isEnabled());
+    storageSummary_->setToolTip(historyButton->toolTip());
     root->addWidget(storageSummary_);
 
     auto* content = new QSplitter(Qt::Vertical, central);
@@ -410,8 +413,9 @@ void MainWindow::refreshStats(quint64 batches, quint64 samples) {
         queueDepth_->setText(QStringLiteral("%1 / %2").arg(s.queued).arg(s.capacity));
         const auto alarmError = service_->alarmError();
         const bool loss = s.rejected || s.failed || !s.error.empty() || !alarmError.isEmpty();
-        const auto state = loss ? QStringLiteral("写入异常") :
-            s.warning ? QStringLiteral("队列已达 80%") : QStringLiteral("SQLite WAL");
+        auto state = service_->sampleStorageLabel();
+        if (loss) state += QStringLiteral(" · 写入异常");
+        else if (s.warning) state += QStringLiteral(" · 队列已达 80%");
         const auto style = loss ? QStringLiteral("color: #b91c1c; font-weight: 600;") :
             s.warning ? QStringLiteral("color: #9a3412; font-weight: 600;") : QStringLiteral("color: #475569;");
         if (storageSummary_->styleSheet() != style) storageSummary_->setStyleSheet(style);
