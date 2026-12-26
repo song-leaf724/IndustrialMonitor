@@ -17,6 +17,9 @@ endif()
 add_executable(chunk_check chunk_check.cpp)
 target_link_libraries(chunk_check PRIVATE bench_runtime industrial_options Qt6::Core)
 
+add_executable(queue_latency queue_latency.cpp)
+target_link_libraries(queue_latency PRIVATE bench_runtime industrial_options Qt6::Core)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(chunk_crash_check chunk_crash_check.cpp)
     target_link_libraries(chunk_crash_check PRIVATE bench_runtime industrial_options Qt6::Core)

@@ -1,5 +1,7 @@
 # A100 服务器部署与 SSH 隧道
 
+[v1.0 Windows 使用说明](windows_release.md) · [存储选择与恢复](w9_storage.md)
+
 服务器运行 `node_agent`，本地电脑运行 Qt 监控端。以下步骤使用普通用户权限。示例中的 `user@gpu-server` 请替换成实际账号和分配到的 GPU 节点。集群有作业调度器时，在获准使用 GPU 的作业环境中启动代理，确认 SSH 转发的终点也是该节点。
 
 ## 1. 在服务器检查环境
@@ -16,7 +18,7 @@ nvidia-smi --query-gpu=index,temperature.gpu,utilization.gpu,memory.used,memory.
 ## 2. 在用户目录构建并启动
 
 ```bash
-git clone --branch v0.3 --depth 1 https://github.com/song-leaf724/IndustrialMonitor.git
+git clone --branch v1.0 --depth 1 https://github.com/song-leaf724/IndustrialMonitor.git
 cd IndustrialMonitor
 cmake -S apps/node_agent -B build-agent -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build build-agent -j2

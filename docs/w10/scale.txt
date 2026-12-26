@@ -1,0 +1,3 @@
+QINFO  : MonitorTests::liveScale(16-gpus) nodes 4 GPUs 16 elapsed ms 1989 outage batches by node QList(0, 5, 5, 5) outage frames 10 total batches by node QList(10, 19, 19, 19) total samples 1541
+QINFO  : MonitorTests::liveScale(64-gpus) nodes 16 GPUs 64 elapsed ms 2271 outage batches by node QList(0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5) outage frames 11 total batches by node QList(10, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19) total samples 6785
+Totals: 4 passed, 0 failed, 0 skipped, 0 blacklisted, 4370ms

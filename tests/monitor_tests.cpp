@@ -7,6 +7,7 @@
 #include "trend_chart.h"
 
 #include <QComboBox>
+#include <QFile>
 #include <QLineEdit>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -16,13 +17,42 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
+#include <QTextStream>
 #include <QtTest/QtTest>
 #include <algorithm>
+#include <optional>
 #include <set>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <psapi.h>
+#endif
 
 using namespace industrial::core;
 
 namespace {
+double residentMemoryMiB() {
+#ifdef Q_OS_WIN
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, counters.cb))
+        return static_cast<double>(counters.WorkingSetSize) / (1024 * 1024);
+#elif defined(Q_OS_LINUX)
+    QFile status("/proc/self/status");
+    if (status.open(QIODevice::ReadOnly)) {
+        for (auto line = status.readLine(); !line.isEmpty(); line = status.readLine()) {
+            if (line.startsWith("VmRSS:")) {
+                bool ok = false;
+                const auto kib = line.simplified().split(' ').value(1).toULongLong(&ok);
+                if (ok) return static_cast<double>(kib) / 1024;
+                break;
+            }
+        }
+    }
+#endif
+    return -1;
+}
+
 SystemConfig testConfig(quint16 port) {
     return {{{"agent", "agent", "127.0.0.1", port, 1, 40, "node"},
              {"motor", "motor", "127.0.0.1", 15020, 1, 40, "mock"}},
@@ -85,7 +115,8 @@ private slots:
         auto* ack = dialog->findChild<QPushButton*>("alarmAckButton");
         auto* status = dialog->findChild<QLabel*>("alarmStatus");
         QVERIFY(ack && ack->isEnabled() && status);
-        QTRY_VERIFY(status->text().contains("agent.gpu0.temp") && !status->text().contains("已提交 0 点"));
+        QTRY_VERIFY2(status->text().contains("agent.gpu0.temp") && !status->text().contains("已提交 0 点"),
+                     qPrintable(status->text() + " / " + QString::fromStdString(service.storageStats().error)));
         ack->click();
         const auto acknowledged = service.alarmSnapshot().front();
         QVERIFY(acknowledged.live && acknowledged.event.ack_ms && !acknowledged.event.end_ms);
@@ -272,11 +303,142 @@ private slots:
         QCOMPARE(groups->currentData().toString(), QString("电机"));
     }
 
+    void liveScale_data() {
+        QTest::addColumn<int>("nodeCount");
+        QTest::newRow("16-gpus") << 4;
+        QTest::newRow("64-gpus") << 16;
+    }
+
+    void liveScale() {
+        QFETCH(int, nodeCount);
+        if (!qEnvironmentVariableIsSet("MONITOR_SCALE_PORT"))
+            QSKIP("Set MONITOR_SCALE_PORT to a live WSL node_agent with four GPUs");
+        bool validPort = false;
+        const auto agentPort = qEnvironmentVariable("MONITOR_SCALE_PORT").toUShort(&validPort);
+        QVERIFY(validPort && agentPort != 0);
+
+        // Route one session through a local TCP relay so a real disconnect affects only that node.
+        QTcpServer relay;
+        QVERIFY(relay.listen(QHostAddress::LocalHost));
+        const auto relayPort = relay.serverPort();
+        QPointer<QTcpSocket> relayedClient;
+        connect(&relay, &QTcpServer::newConnection, &relay, [&] {
+            auto* client = relay.nextPendingConnection();
+            relayedClient = client;
+            auto* upstream = new QTcpSocket(client);
+            const auto forwardRequest = [client, upstream] {
+                if (upstream->state() == QAbstractSocket::ConnectedState)
+                    upstream->write(client->readAll());
+            };
+            connect(client, &QTcpSocket::readyRead, upstream, forwardRequest);
+            connect(upstream, &QTcpSocket::connected, upstream, forwardRequest);
+            connect(upstream, &QTcpSocket::readyRead, client, [client, upstream] {
+                client->write(upstream->readAll());
+            });
+            connect(upstream, &QTcpSocket::errorOccurred, client, [client] { client->abort(); });
+            connect(upstream, &QTcpSocket::disconnected, client, [client] { client->abort(); });
+            connect(client, &QTcpSocket::disconnected, client, &QObject::deleteLater);
+            upstream->connectToHost(QHostAddress::LocalHost, agentPort);
+        });
+
+        SystemConfig config;
+        for (int i = 0; i < nodeCount; ++i) {
+            const auto id = "scale-" + std::to_string(i);
+            config.devices.push_back({id, id, "127.0.0.1", i == 0 ? relayPort : agentPort, 1, 100, "node"});
+        }
+        MonitorService service(std::move(config));
+        MainWindow window(&service);
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.show();
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QVERIFY(service.start().ok);
+        auto* nodes = window.findChild<QComboBox*>("nodeSelector");
+        auto* groups = window.findChild<QComboBox*>("groupSelector");
+        auto* chart = window.findChild<TrendChart*>();
+        QVERIFY(nodes && groups && chart);
+        QTRY_COMPARE_WITH_TIMEOUT(nodes->count(), nodeCount, 1000);
+        const auto hasFourFreshGpus = [](const NodeView& node) {
+            std::set<QString> gpuGroups;
+            for (const auto& reading : node.readings)
+                if (!reading.stale && reading.group.startsWith("gpu")) gpuGroups.insert(reading.group);
+            return gpuGroups.size() == 4;
+        };
+        const auto allOnline = [&](const QVector<NodeView>& views) {
+            return std::all_of(views.cbegin(), views.cend(), [&](const NodeView& view) {
+                return view.status == QStringLiteral("在线") && view.batches >= 5 && hasFourFreshGpus(view);
+            });
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(allOnline(service.snapshot()), 8000);
+        nodes->setCurrentIndex(1);
+        QTRY_COMPARE_WITH_TIMEOUT(groups->count(), 5, 1500);
+        for (int i = 0; i < groups->count(); ++i) {
+            if (groups->itemData(i).toString().startsWith("gpu")) {
+                groups->setCurrentIndex(i);
+                break;
+            }
+        }
+        QVERIFY(groups->currentData().toString().startsWith("gpu"));
+
+        relay.close();
+        QVERIFY(relayedClient);
+        relayedClient->abort();
+        QTRY_VERIFY_WITH_TIMEOUT(service.snapshot().front().status.startsWith("等待重连"), 3000);
+        const auto disconnected = service.snapshot();
+        QVERIFY(std::all_of(disconnected.front().readings.cbegin(), disconnected.front().readings.cend(),
+                            [](const Reading& reading) { return reading.stale; }));
+        const auto initialFrames = chart->renderedFrames();
+        const auto healthyNodesAdvance = [&] {
+            const auto current = service.snapshot();
+            for (int i = 1; i < nodeCount; ++i)
+                if (current[i].batches < disconnected[i].batches + 5 || !hasFourFreshGpus(current[i]))
+                    return false;
+            return chart->renderedFrames() >= initialFrames + 5;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(healthyNodesAdvance(), 4000);
+        const auto outage = service.snapshot();
+        QCOMPARE(outage.front().batches, disconnected.front().batches);
+        const auto outageFrames = chart->renderedFrames() - initialFrames;
+
+        QVERIFY(relay.listen(QHostAddress::LocalHost, relayPort));
+        const auto recovered = [&] {
+            const auto current = service.snapshot();
+            return allOnline(current) && current.front().batches >= outage.front().batches + 5;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(recovered(), 8000);
+        QVector<quint64> outageBatches;
+        QVector<quint64> totalBatches;
+        quint64 totalSamples = 0;
+        const auto finished = service.snapshot();
+        for (int i = 0; i < nodeCount; ++i) {
+            outageBatches.push_back(outage[i].batches - disconnected[i].batches);
+            totalBatches.push_back(finished[i].batches);
+            totalSamples += finished[i].samples;
+        }
+        qInfo() << "nodes" << nodeCount << "GPUs" << nodeCount * 4 << "elapsed ms" << elapsed.elapsed()
+                << "outage batches by node" << outageBatches << "outage frames" << outageFrames
+                << "total batches by node" << totalBatches << "total samples" << totalSamples;
+    }
+
     // Opt-in integration run against a live WSL agent. The motor is taken
     // offline for 30 s while the other node and the dashboard keep running.
     void liveDashboard() {
         const int seconds = qEnvironmentVariableIntValue("MONITOR_SOAK_SECONDS");
         if (seconds < 60) QSKIP("Set MONITOR_SOAK_SECONDS >= 60 and run node_agent --simulate-gpus 3");
+        const bool recordSoak = qEnvironmentVariableIsSet("MONITOR_SOAK_CSV");
+        std::optional<QTemporaryDir> storageDir;
+        QFile csv(qEnvironmentVariable("MONITOR_SOAK_CSV"));
+        QTextStream stream(&csv);
+        if (recordSoak) {
+            storageDir.emplace();
+            QVERIFY(storageDir->isValid());
+            QVERIFY2(csv.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::NewOnly),
+                     qPrintable(csv.errorString()));
+            stream << "phase,elapsed_ms,agent_batches,motor_batches,agent_samples,motor_samples,"
+                      "rendered_frames,rss_mib,queued,inflight,committed,rejected,failed\n";
+            stream.flush();
+            QVERIFY(csv.flush());
+        }
         auto result = loadConfigFromFile(MIXED_CONFIG_PATH);
         QVERIFY(result.ok);
         auto config = std::move(result.value);
@@ -300,7 +462,8 @@ private slots:
         MainWindow window(&service);
         window.setAttribute(Qt::WA_DontShowOnScreen);
         window.show();
-        service.start();
+        const auto started = service.start(storageDir ? storageDir->filePath("history.db") : QString{});
+        QVERIFY2(started.ok, started.error.c_str());
         auto* nodes = window.findChild<QComboBox*>("nodeSelector");
         auto* groups = window.findChild<QComboBox*>("groupSelector");
         auto* pause = window.findChild<QPushButton*>("pauseButton");
@@ -311,6 +474,17 @@ private slots:
         groups->setCurrentIndex(groups->findData("gpu1"));
         QElapsedTimer elapsed;
         elapsed.start();
+        const auto record = [&](const char* phase, const auto& state, const auto& stats) {
+            const auto elapsedMs = elapsed.elapsed();
+            const auto rss = residentMemoryMiB();
+            stream << phase << ',' << elapsedMs << ',' << state[0].batches << ',' << state[1].batches
+                   << ',' << state[0].samples << ',' << state[1].samples << ',' << chart->renderedFrames()
+                   << ',' << QString::number(rss, 'f', 3) << ',' << quint64(stats.queued)
+                   << ',' << quint64(stats.inflight) << ',' << quint64(stats.committed)
+                   << ',' << quint64(stats.rejected) << ',' << quint64(stats.failed) << '\n';
+            stream.flush();
+            return csv.flush() && stream.status() == QTextStream::Ok && rss >= 0;
+        };
         quint64 last = 0;
         for (int t = 1; t <= seconds; ++t) {
             const auto wait = t * 1000 - elapsed.elapsed();
@@ -333,6 +507,8 @@ private slots:
                 window.resize(t % 20 == 0 ? 1080 : 1250, 720);
             }
             if (t % 10 == 2 && groups->count() >= 5) groups->setCurrentIndex((t / 10) % 5);
+            if (recordSoak && (t % 60 == 0 || t == seconds))
+                QVERIFY(record("running", state, service.storageStats()));
             if (t % 60 == 0 || t == 44 || t == seconds) {
                 qInfo() << t << "s, agent batches" << last << "motor batches" << state[1].batches
                         << "rendered frames" << chart->renderedFrames();
@@ -341,6 +517,15 @@ private slots:
         const auto recent = service.history("WSL", "gpu0.temp");
         QVERIFY(!recent.isEmpty() && recent.size() <= 62);
         QVERIFY(chart->renderedFrames() > static_cast<quint64>(seconds * 10));
+        if (recordSoak) {
+            service.stop();
+            const auto state = service.snapshot();
+            const auto stats = service.storageStats();
+            QVERIFY(record("drained", state, stats));
+            QVERIFY2(stats.error.empty(), stats.error.c_str());
+            QCOMPARE(stats.queued + stats.inflight + stats.failed + stats.rejected + stats.duplicates, 0u);
+            QCOMPARE(stats.committed, state[0].samples + state[1].samples);
+        }
     }
 };
 
