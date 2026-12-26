@@ -14,7 +14,7 @@ Result<bool> Directory::addBatch(View batch, std::int64_t fileOffset) {
     for (const auto& b : parsed.value.blocks) {
         auto& point = points_[std::string(b.pointId)];
         if (point.blocks.empty()) point.deviceId = b.deviceId;
-        else if (point.blocks.back().info.maxTs >= b.info.minTs) point.ordered = false;
+        else if (point.blocks.back().info.maxTs > b.info.minTs) point.ordered = false;
         point.blocks.push_back({b.info, fileOffset + static_cast<std::int64_t>(b.offset), runs});
     }
     return Result<bool>::success(true);
@@ -27,7 +27,8 @@ Result<bool> Directory::visit(const RangeQuery& range, Visitor&& visitor) const 
             return Result<bool>::success(true);
         auto it = point.blocks.begin();
         const auto end = point.blocks.end();
-        // Block bounds are inclusive. Query bounds are half open.
+        // Strict lower_bound keeps every block ending at start_ms, even across ties.
+        // The half-open range excludes end_ms, so a block starting there ends the scan.
         if (point.ordered) {
             it = std::lower_bound(it, end, range.start_ms, [](const Block& b, auto start) {
                 return b.info.maxTs < start;

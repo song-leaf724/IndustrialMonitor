@@ -179,6 +179,54 @@ private slots:
         verifyRows(*store, std::array{aHigh, bLow}, ties);
     }
 
+    void queriesEqualBlockBoundariesAndOutOfOrderBlocks() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto path = temp.filePath(QStringLiteral("samples.chunk")).toStdString();
+        auto store = makeChunkStore(2);
+        QVERIFY(store->open(path).ok);
+
+        const auto base = generate(1).front();
+        const auto row = [&](std::int64_t time, std::uint64_t sequence) {
+            auto sample = base;
+            sample.sample.ts_ms = time;
+            sample.sample.seq = sequence;
+            return sample;
+        };
+        const auto before = row(0, 1);
+        const auto tie1 = row(5, 2);
+        const auto tie2 = row(5, 3);
+        const auto tie3 = row(5, 4);
+        const auto tie4 = row(5, 5);
+        const auto after = row(10, 6);
+        for (const auto& block : {std::array{before, tie4}, std::array{tie3, tie1}, std::array{after, tie2}}) {
+            const auto result = store->appendBatch(block);
+            QVERIFY2(result.ok, result.error.c_str());
+            QCOMPARE(result.value, block.size());
+        }
+
+        const auto point = base.sample.point_id;
+        const RangeQuery ties{.point_id = point, .start_ms = 5, .end_ms = 10};
+        verifyRows(*store, std::array{tie1, tie2, tie3, tie4}, ties);
+        verifyRows(*store, std::array{before}, {.point_id = point, .start_ms = 0, .end_ms = 5});
+        verifyRows(*store, std::array{after}, {.point_id = point, .start_ms = 10, .end_ms = 11});
+        auto limited = ties;
+        limited.limit = 2;
+        verifyRows(*store, std::array{tie3, tie4}, limited);
+
+        const auto lateBefore = row(-2, 7);
+        const auto lateTie = row(5, 8);
+        const auto result = store->appendBatch(std::array{lateTie, lateBefore});
+        QVERIFY2(result.ok, result.error.c_str());
+        QCOMPARE(result.value, std::size_t{2});
+        QVERIFY(store->flush().ok);
+        store->close();
+        QVERIFY(store->open(path, true).ok);
+        verifyRows(*store, std::array{lateBefore}, {.point_id = point, .start_ms = -2, .end_ms = 0});
+        verifyRows(*store, std::array{tie1, tie2, tie3, tie4, lateTie}, ties);
+        verifyRows(*store, std::array{tie4, lateTie}, limited);
+    }
+
     void rejectsInvalidRowsAndPointDeviceConflictsAtomically() {
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
